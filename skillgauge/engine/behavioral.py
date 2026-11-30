@@ -765,8 +765,8 @@ def run_eval(inspect_eval, task, *, log_dir: str, **kwargs):
     and paid for, and the gate blamed "every case errored".
 
     The interrupt does not always land there. In `eval()`'s synchronous setup
-    it surfaces as `KeyboardInterrupt`, and on Python 3.10 anyio can surface it
-    as `CancelledError`; both are taken as the stop they are, and the readback
+    it surfaces as `KeyboardInterrupt`, and anyio can surface it as
+    `CancelledError`; both are taken as the stop they are, and the readback
     runs the same way.
 
     So the log is read back from `log_dir`, and only this call's. The default

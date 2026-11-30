@@ -1,0 +1,34 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+name: python-versions
+
+# Declared, tested and shipped Python versions must agree, and must track what
+# upstream still supports. The offline half runs on every PR that touches them;
+# the weekly run asks endoflife.date, so a release going end-of-life fails here.
+
+on:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - README.md
+      - .github/workflows/selftest.yml
+      - tools/check_python_versions.py
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check versions agree
+        run: python tools/check_python_versions.py ${{ github.event_name != 'pull_request' && '--eol' || '' }}

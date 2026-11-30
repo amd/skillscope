@@ -6183,7 +6183,7 @@ class TestAStoppedRunKeepsWhatItFinished(unittest.TestCase):
 
     def test_an_interrupt_that_escapes_eval_is_still_the_stop(self) -> None:
         # In `eval()`'s own setup the interrupt surfaces as an exception, and
-        # on 3.10 anyio can surface it as `CancelledError`.
+        # anyio can surface it as `CancelledError`.
         for raised in (KeyboardInterrupt, asyncio.CancelledError):
             with self.subTest(raised=raised.__name__):
                 def interrupted(task, **_):
@@ -6489,8 +6489,8 @@ class TestTheGracefulStopReachesAParkedLoop(unittest.TestCase):
             "started = time.perf_counter()\n"
             "try:\n"
             "    anyio.run(anyio.sleep, 30)\n"
-            # Before 3.11 anyio cannot turn the cancel back into
-            # `KeyboardInterrupt` (no `Task.uncancel`); either means it landed.
+            # anyio may or may not turn the cancel back into
+            # `KeyboardInterrupt`; either means it landed.
             "except (KeyboardInterrupt, asyncio.CancelledError):\n"
             "    print(time.perf_counter() - started)\n"
         )

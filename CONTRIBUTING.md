@@ -39,7 +39,7 @@ Do not open a public issue for a security problem. See [SECURITY.md](SECURITY.md
 
 ## Development setup
 
-You need Python 3.10 or newer, the floor [pyproject.toml](pyproject.toml)
+You need Python 3.11 or newer, the floor [pyproject.toml](pyproject.toml)
 declares. From a clone:
 
 ```bash
@@ -78,7 +78,7 @@ pull request:
 | Action against a throwaway repo (its step that checks this repo's own references) | `python -m skillscope structural --docs '*.md,docs/**/*.md'` |
 | Sandbox machinery | `python tools/sandbox_smoketest.py <fixture> --skill <name> --expect-sandbox docker`, against a fixture repo the workflow builds inline |
 
-The unit suite runs on Ubuntu and Windows with Python 3.10 and 3.12. It grades
+The unit suite runs on Ubuntu and Windows with each Python version `pyproject.toml` lists. It grades
 no skills of its own and calls no model. Some tests do read this tree, such as
 `pyproject.toml`, `bootstrap/launch.py`, `.github/workflows/skill-evals.yml` and
 `examples/skill-with-a-device/evals`, so editing one of those is what turns them
