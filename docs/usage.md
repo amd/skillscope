@@ -15,6 +15,7 @@ CLI flag, and every workflow input. For writing a skill's dataset, see
 * [evals.json](#evalsjson)
 * [Configuring the repo under test](#configuring-the-repo-under-test)
 * [What the structural check asserts](#what-the-structural-check-asserts)
+* [What a run records](#what-a-run-records)
 * [References](#references)
 * [Routing, and the bar it is held to](#routing-and-the-bar-it-is-held-to)
 * [Hardware a skill needs](#hardware-a-skill-needs)
@@ -172,12 +173,17 @@ verdict, and the report about a skill that does not exist. A missing
 that is not valid YAML stops the file loading at all, and what you see is an
 agent that simply never uses the skill. So every `SKILL.md` is read first:
 
-| What | Bar |
-| --- | --- |
-| frontmatter | opens the file, is valid YAML, and is a mapping |
-| `name` | non-empty, at most 64 characters, lowercase-with-hyphens, free of `anthropic` and `claude`, and equal to the folder name |
-| `description` | non-empty, at most 1024 characters |
-| body | at most 500 lines — past that it is reference material, and an agent reads it in full every time the skill loads |
+| What | Bar | Check |
+| --- | --- | --- |
+| the file | opens | `skill.file_readable` |
+| frontmatter | opens the file, is valid YAML, and is a mapping | `skill.frontmatter_present`, `skill.frontmatter_valid`, `skill.frontmatter_mapping` |
+| `name` | non-empty, at most 64 characters, lowercase-with-hyphens, free of `anthropic` and `claude`, and equal to the folder name | `skill.name_present`, `skill.name_length`, `skill.name_pattern`, `skill.name_not_reserved`, `skill.name_matches_folder` |
+| `description` | non-empty, at most 1024 characters | `skill.description_present`, `skill.description_length` |
+| body | at most 500 lines — past that it is reference material, and an agent reads it in full every time the skill loads | `skill.body_length` |
+
+The third column is the name the run records the answer under. Every check has
+one, and the full list is `CHECKS` in [`skillscope/checks.py`](../skillscope/checks.py)
+— see [what a run records](#what-a-run-records).
 
 A directory that holds no `SKILL.md` is simply not a skill, and is passed over
 without a word. Matching *no* skill at all is the case that is reported, since
@@ -196,6 +202,140 @@ skill_sections: Description,Owner,License
 No manifest is read. Which skills a repo publishes, and where it lists them, is
 that repo's business — a harness with an opinion about it would be a second
 place to update every time a skill ships.
+
+## What a run records
+
+Every structural run writes one JSON file, to
+`.skillscope/runs/structural-<timestamp>.json` by default, the same place and
+the same way routing and behavioral write theirs. `--output` puts it somewhere
+else; `--summary` writes the markdown half, and defaults to
+`$GITHUB_STEP_SUMMARY` when that is set. A passing run writes one too — a run
+that found nothing is still a run that checked something, and a record only
+kept when it fails cannot be compared against the run before it.
+
+If the report cannot be written — a read-only repo root, an unwritable
+`--summary` or `$GITHUB_STEP_SUMMARY` — the run says so on stderr and carries
+on:
+
+```
+[evals] could not write the JSON report to /repo/.skillscope/runs/structural-….json: [Errno 13] Permission denied
+```
+
+The same holds for a stdout that stops taking writes — a reader that closed the
+pipe, a device with no room, an `fd 1` closed before the process started. On a
+run that found something, the findings still reach stderr and the exit code is
+still 1. A run that found *nothing* has already printed its `[evals] OK:` lines
+by then, and ends the way it always has, which on `origin/main` is a traceback
+from the interpreter's own flush; that is unchanged here.
+
+A gate that *passes* leaves stdout exactly as it found it, so the graded report
+behind it — written strictly, because by then the run has been paid for — still
+fails loudly rather than vanishing. A gate that stops the run retires stdout,
+because nothing follows it.
+
+The findings are the point, and the record is how they are kept. This is
+the one place `structural` and the gate print something the same commands
+printed nothing of before they wrote a report at all. The exit code is
+unchanged, and so is every other line. The graded commands behave differently
+on purpose: by the time they write, a run has been paid for, so a failed write
+stops them rather than passing quietly.
+
+One record per thing a check found, under `cases` — the same key routing,
+behavioral and staleness put their per-item list under, so a reader finds it in
+the same place whichever mode wrote the file.
+
+The counts are not comparable across modes, and `totals` is where to read them
+rather than the length of that list. A graded case is one prompt put to an
+agent; one of these is one check against one skill, and a repo of eighteen
+skills has four hundred of them. `totals.records`, `totals.checks_recorded` and
+`totals.checks_known` each name what they counted.
+
+```json
+{
+  "check": "skill.description_present",
+  "skill": "serving-llms-on-epyc",
+  "status": "failed",
+  "message": "serving-llms-on-epyc/SKILL.md: frontmatter `description` is missing, ...",
+  "file": "serving-llms-on-epyc/SKILL.md",
+  "line": null
+}
+```
+
+Three statuses, and the third is the one that matters:
+
+| Status | Means |
+| --- | --- |
+| `passed` | the check ran and found nothing wrong |
+| `failed` | the check ran and found something. The run exits 1 on any of these, and the sentence is the one stderr has always printed |
+| `incomplete` | the check got no answer, which is not the same as finding nothing. See below |
+
+`incomplete` exists because without it those cases look exactly like a pass,
+which is the one way a green run can lie. A check is recorded that way
+wherever this harness skipped it rather than answered it:
+
+| What happened | What goes unanswered |
+| --- | --- |
+| `SKILL.md` will not open | every other check for that skill, including the files this repo requires beside it. Those are read from the folder and could be checked; this harness gives up on the skill instead, and the record says so rather than guessing ([#53](https://github.com/amd/skillscope/issues/53)) |
+| frontmatter will not parse, or is not a mapping | everything the frontmatter was going to answer. The checks *before* the one that failed are recorded as passed: a block has to be found before it can be parsed |
+| no `name` in the frontmatter | the four checks about that name's length, shape, reserved words and folder |
+| a required file is missing | whether it can be read, and the sections in it |
+| a required file will not open | the sections in it |
+| a required file is not markdown | whether it can be read, and its sections. A `##` heading is a markdown thing, a `.txt` card declares none, and looking for one is the only reason this harness opens a required file |
+| this repo names `skill_files` but no `skill_sections` | `skill.required_file_readable`, recorded once repo-wide. The file is looked for but never opened |
+| the dataset is not valid JSON | the schema, every case's `workspace`, and the repo-wide id check. There was no document to ask |
+| the dataset's top level is not an object, or `evaluations` holds something that is not an array | every case's `workspace`, and the repo-wide id check. Content is there and none of it was read. The schema is *not* withdrawn: the complaint beside this is the schema's answer |
+| an evaluation did not match the schema **and was dropped** | every case's `workspace`, and the repo-wide id check. The entry was discarded before its `workspace` and its `id` were read |
+| any dataset in the repo was not read in full | `dataset.case_ids_unique`. Ids are pooled repo-wide, so a corpus missing one file cannot say an id in it is used once |
+| `evals/machine.yml` will not parse | the prerequisites declared in it |
+| a markdown file will not open | the reference checks over it, and the external URL check: the URLs written in a file nobody opened were never fetched either |
+| a heading anchor points into a markdown file that is not there | that anchor. The broken link is its own finding; whether the heading exists is a separate question with no file to ask it of. A fragment on anything but markdown — a `.png`, a directory — withdraws nothing, because no heading is ever looked for there |
+| a heading anchor points into a file that will not open | that anchor. The link is not broken, but which headings the target declares is unknown |
+| `--skills-dir` matched no skill, and `--docs` was given | `repo.skills_found`. A repo gating on its own prose is a real run, so this is not a failure, but nor did it find a skill |
+| this repo set no `skill_files` or `skill_sections` | those checks, recorded once repo-wide rather than under every skill |
+| `--min-positive` and `--min-negative` are both zero | `dataset.present` and the two `tier0` checks, recorded once repo-wide. A skill need not ship a dataset, so one without it is not a finding. The skills that do ship one are still recorded |
+| a skill ships no dataset, with the bar on | that skill's two `tier0` counts. There is nothing to count |
+| `--external` was not passed | every external URL |
+| `--external` was passed and `--exclude-url` excluded some or all of the URLs | every external URL. "Every external URL answered" is a claim about all of them, and an excluded one was never asked. The record names the ones that went unasked |
+| `--external` was passed and the offline checks failed | every external URL. The run is going to exit 1 on what is already found, so it does not pay for a network sweep first |
+
+A dataset that offers no evaluations at all — an empty `evaluations` array, or no
+such key — withdraws nothing. Nought offered and nought parsed is the whole of
+the file, so the checks over a corpus can still answer for the rest of it. Nor
+does a complaint that costs no evaluation, such as a stray top-level key: every
+case is still read and every `workspace` still looked at.
+
+Nothing here carries a severity: skillscope is a gate, a check passes or it
+does not, and a severity scale invites arguing about the threshold instead of
+fixing the finding.
+
+Two runs are compared on `check` and `skill`, which is what the names are for.
+A pair can carry more than one record where a check finds more than one thing
+about a skill — two broken links, two missing required files — so compare the
+set of records under a pair rather than assuming there is one.
+
+Three checks are absent from a gate's report rather than recorded in it:
+`repo.skills_found`, `dataset.case_ids_unique` and `reference.external_url`. The
+first two are assertions about the whole repository, and a gate reads only the
+skills the run is about to install; a duplicate id *within* that scope is still
+reported. The third is absent because the gate never fetches: `--external` is a
+flag on `skillscope structural`, and the gate makes the offline checks only.
+
+### The gate writes one too
+
+`routing`, `behavioral` and `staleness` each run the structural checks before
+they spend anything, and that gate records what it checked — otherwise a run
+stopped at the turnstile leaves prose on stderr and nothing else.
+
+Its report goes to `.skillscope/runs/gate-structural-<timestamp>.json`, and the
+name is the point. **The gate is scoped**: it reads only the skills that run is
+about to install, not the repo. A consumer globbing `structural-*.json` for a
+repo-wide trend must not pick up a two-skill report, or every skill outside the
+room reads as having lost its checks. `meta` says so as well — `scoped`, `gate`,
+`command`, and the `skills` the run covered.
+
+`--output` names the routing or behavioral report on those commands, so the gate
+does not take it. The markdown reaches `$GITHUB_STEP_SUMMARY` only when the gate
+stopped the run, because that is when nothing else will fill it.
 
 ## References
 

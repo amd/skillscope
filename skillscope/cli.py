@@ -82,6 +82,7 @@ from pathlib import Path
 
 from . import (
     behavior,
+    checks,
     config,
     datasets,
     deadline,
@@ -220,25 +221,167 @@ def _selected_skills(names: str) -> list[str]:
     return wanted
 
 
-def _write_report(summary: dict, report: str, args: argparse.Namespace, label: str) -> Path:
+def _write_report(
+    summary: dict,
+    report: str,
+    args: argparse.Namespace,
+    label: str,
+    *,
+    tolerant: bool = False,
+) -> Path:
+    """Write the run's record, and say where it went.
+
+    `tolerant` is for the two commands this record is new to -- ``structural``
+    and the gate -- which wrote nothing before it existed and so could not be
+    stopped by a repo they cannot write to. There, a failed write costs the
+    record and says so, rather than costing every finding the run just made.
+    The graded commands keep the old behaviour deliberately: by the time they
+    reach here the run has been paid for, and losing that artifact quietly is
+    the worse trade.
+
+    The two writes are guarded separately because they are two artifacts in
+    two places. One message covering both would name whichever is mentioned
+    first, which is how a failure to write the step summary came to be
+    reported as a failure to write the JSON -- on a run where the JSON was
+    sitting on disk, with stdout saying so two lines above.
+    """
     if args.output:
         output = Path(args.output)
     else:
         output = (
             config.active().root / RUNS_DIRNAME / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.json"
         )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    except OSError as exc:
+        if not tolerant:
+            raise
+        _unwritable("JSON report", output, exc)
+        written = False
+    else:
+        written = True
 
-    print()
-    print(report)
-    print(f"[evals] JSON report: {output}")
+    try:
+        print()
+        print(report)
+        if written:
+            print(f"[evals] JSON report: {output}")
+    except (OSError, UnicodeEncodeError):
+        # `UnicodeEncodeError` as well, which is a `ValueError` and so slipped
+        # past a catch for `OSError` alone. A stdout under a legacy encoding
+        # cannot take a repo path with an accent in it, and the markdown
+        # carries the repo path -- so the report went down taking the
+        # findings with it, on a run `origin/main` reported normally because
+        # it printed no report at all.
+        if not tolerant:
+            raise
+        _stdout_closed()
 
     summary_path = args.summary or os.environ.get("GITHUB_STEP_SUMMARY", "")
     if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as handle:
-            handle.write(report)
+        try:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write(report)
+        except OSError as exc:
+            if not tolerant:
+                raise
+            _unwritable("step summary", Path(summary_path), exc)
     return output
+
+
+def _say(line: str) -> None:
+    """Put one line on stdout, leaving nothing behind if it cannot go.
+
+    `print` writes into Python's buffer and only meets the pipe when that
+    buffer drains. If draining fails the bytes stay put, and the
+    interpreter's own flush as it exits raises on them, prints `Exception
+    ignored` and forces status 120 -- so a gate that passed behind a
+    reader that had gone away ended a run `origin/main` ended at 0.
+
+    Writing at the file descriptor skips the buffer, so a refused write
+    refuses cleanly and there is nothing left to choke on later. The
+    flush beforehand keeps this line behind whatever is already queued;
+    if that flush is what fails, the buffer is poisoned already and
+    adding to it helps nobody.
+
+    A stream with no descriptor -- a `StringIO` under a test, a wrapper
+    someone substituted -- falls back to writing through it, which is
+    what such a stream wants anyway.
+    """
+    try:
+        sys.stdout.flush()
+        fd = sys.stdout.fileno()
+    except (OSError, ValueError, AttributeError):
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+        return
+    try:
+        os.write(fd, (line + "\n").encode())
+    except OSError:
+        pass
+
+
+def _stdout_is_dead() -> bool:
+    """Whether stdout has stopped accepting what this process writes.
+
+    `None` as well as a stream that raises. CPython sets `sys.stdout` to
+    `None` when fd 1 is already closed at interpreter start -- `skillscope
+    structural 1>&-` -- which makes `print` a silent no-op and
+    `sys.stdout.flush()` an `AttributeError`. That is as dead as a broken
+    pipe and has to be answered the same way, or the probe meant to spot a
+    lost stdout becomes the thing that loses the findings.
+    """
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError, AttributeError):
+        # A reader that went away (`BrokenPipeError`, an `OSError`), a
+        # device with no room (also `OSError`), a stream closed or
+        # detached (`ValueError`), or no stream at all -- `sys.stdout` is
+        # `None` when fd 1 was closed before the interpreter started, and
+        # `None.flush()` is the `AttributeError`. Nothing to salvage in
+        # any of them, so they get one answer. An explicit `is None`
+        # check above this would be unreachable for the same reason.
+        return True
+    return False
+
+
+def _stdout_closed() -> None:
+    """Stop writing to a stdout nobody is reading, and keep the findings.
+
+    A reader that closes the pipe early -- ``skillscope structural | head -1``
+    -- breaks the next write to stdout. On `origin/main` `structural` wrote
+    a handful of lines there and the gate wrote none at all, so there was
+    almost nothing to break; the report this branch adds is what a dead
+    reader now breaks on. Trading every finding, and the exit code with
+    them, for a traceback about a pipe inverts what the command is for --
+    the same trade `_unwritable` refuses for a report that will not write.
+
+    stdout is replaced rather than merely ignored, because every later
+    write would raise again, including the interpreter's own flush as it
+    exits, which prints `Exception ignored` and sets a status of its own.
+    """
+    try:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    except OSError:  # pragma: no cover -- nothing left to do about it
+        pass
+
+
+def _unwritable(what: str, where: Path, exc: OSError) -> None:
+    """Say which record could not be kept, without losing what it was about.
+
+    A repo root the process cannot write to is ordinary CI hardening, and
+    before this record existed `structural` and the gate wrote nothing and so
+    sailed through one. Letting the write raise would trade every finding the
+    run just made for a traceback about a directory, which inverts what the
+    command is for: the findings are the point, the record is how they are
+    kept. This is the one place the branch's output differs from the run
+    before it, and `docs/usage.md` says so.
+    """
+    print(f"[evals] could not write the {what} to {where}: {exc}", file=sys.stderr)
 
 
 def _report_failures(errors: list[str]) -> None:
@@ -247,12 +390,119 @@ def _report_failures(errors: list[str]) -> None:
         print(f"  - {err}", file=sys.stderr)
 
 
-def _structural_or_exit(skills: list[str] | None = None) -> list[references.Reference]:
-    """Fail before any tokens are spent if the skills are not in shape.
+def _structural_results(
+    skills: list[str] | None = None,
+) -> tuple[list[references.Reference], list[checks.CheckResult], list[Path]]:
+    """Every structural check, and the references they were made over.
 
     The skill folders, the datasets, and the internal references: everything
-    that costs nothing to check. External URLs are left out on purpose: they
-    fail for reasons that have nothing to do with the run being gated.
+    that costs nothing to check. External URLs are left out on purpose -- they
+    need the network, and what to record about a check nobody asked for is the
+    caller's to decide, not this one's.
+
+    Shared by the gate and by ``skillscope structural`` so the two cannot
+    drift apart about what a structural run is.
+    """
+    unreadable: list[Path] = []
+    found = references.collect(skills=skills, unreadable=unreadable)
+    results = (
+        structure.results(skills)
+        + datasets.structural_results(skills)
+        + references.results(found, skills=skills, unreadable=unreadable)
+    )
+    # `unreadable` is handed back as well as consumed. The external URL check
+    # is repo-wide and is made by the caller, if at all, so the caller is the
+    # one that has to know some of the prose was never read: the URLs in a
+    # file nobody opened were not fetched either.
+    return found, results, unreadable
+
+
+# The gate's report, under its own name. Deliberately not `structural-`:
+# a consumer globbing `structural-*.json` for a repo-wide trend would match
+# `structural-gate-*.json` too, and a scoped report read as a repo-wide one
+# shows every skill that was not in the room as having lost its checks.
+GATE_LABEL = "gate-structural"
+
+
+def _write_gate_report(
+    results: list[checks.CheckResult], skills: list[str] | None, command: str
+) -> Path:
+    """Record what the gate checked, scoped and named as such.
+
+    The gate makes the same checks ``skillscope structural`` makes, and used
+    to throw every one of them away -- so a run stopped at the turnstile left
+    the operator prose on stderr and nothing else, which is the condition this
+    whole record exists to end.
+
+    What it is not is a repo-wide run. The gate reads only the skills the run
+    is about to install, so `meta` says which, says that the set is scoped,
+    and says which command asked. ``--output`` is deliberately not honoured:
+    on a graded command that flag names the routing or behavioral report, and
+    the gate must not take it.
+    """
+    cfg = config.active()
+    summary = checks.summarize(
+        results,
+        {
+            "root": str(cfg.root),
+            "skill_globs": list(cfg.skill_globs),
+            "skills": sorted(cfg.skills) if skills is None else sorted(set(skills)),
+            # The two facts a reader needs before comparing this against
+            # anything: it covers a subset, and something else asked for it.
+            "scoped": skills is not None,
+            "gate": True,
+            "command": command,
+            "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+        },
+    )
+    output = (
+        cfg.root / RUNS_DIRNAME / f"{GATE_LABEL}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    )
+    # The gate's whole job is to stop a paid run and say why. It does that
+    # whether or not either of these files lands, so neither may raise.
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    except OSError as exc:
+        _unwritable("JSON report", output, exc)
+    else:
+        # Through `_say`, not `print`. `origin/main` wrote nothing to
+        # stdout from the gate, so no stdout failure could reach it, and
+        # this one line must not become the reason a graded run loses the
+        # findings that stopped it -- nor the reason a gate that passed
+        # ends the run at 120 instead of 0.
+        #
+        # Swapping stdout for the null device would also stop that, and
+        # would reach much further than this line: a gate that passes
+        # hands the process to a graded run whose report is written with
+        # `tolerant=False` on purpose, because by then it has been paid
+        # for. A devnull left behind would swallow it and the failure it
+        # should have raised. Writing at the descriptor costs nothing
+        # beyond this line.
+        _say(f"[evals] JSON report: {output}")
+
+    # The markdown goes to the step summary only when the gate stopped the
+    # run, because then nothing else will write one: the routing or behavioral
+    # report that would have filled it never happens. On a gate that passed,
+    # that report is along in a moment and this would only crowd it.
+    #
+    # Guarded in its own right. It used to sit below the guard above, so a
+    # step summary that would not open took the findings and the exit code
+    # with it -- on the one command whose entire purpose is to report them.
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_path and summary["totals"][checks.FAILED]:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write(checks.render_markdown(summary))
+        except OSError as exc:
+            _unwritable("step summary", Path(summary_path), exc)
+    return output
+
+
+def _structural_or_exit(
+    skills: list[str] | None = None, *, command: str = ""
+) -> list[references.Reference]:
+    """Fail before any tokens are spent if the skills are not in shape.
 
     Given `skills`, only those are read. A graded run passes the skills it is
     about to install, because that is the run it is gating: a neighbour's
@@ -260,14 +510,22 @@ def _structural_or_exit(skills: list[str] | None = None) -> list[references.Refe
     holding it back would make one skill's mistake everybody else's. The
     repo-wide answer is ``skillscope structural``, which passes nothing here
     and is the check that gates a merge.
+
+    What stdout and stderr say is what they always said: the failures, and
+    nothing on a gate that passed. The record is written either way, because
+    a gate that passed still checked something.
     """
-    found = references.collect(skills=skills)
-    errors = (
-        structure.errors(skills)
-        + datasets.structural_errors(skills)
-        + references.internal_errors(found)
-    )
+    found, results, _ = _structural_results(skills)
+    _write_gate_report(results, skills, command)
+    errors = checks.failed(results)
     if errors:
+        # About to end the process, so anything still buffered for a stdout
+        # nobody is reading would surface as the interpreter's own
+        # `Exception ignored` at exit, with an exit code of its own in
+        # place of this one. On the passing path below, the run carries on
+        # and stdout is left exactly as it was found.
+        if _stdout_is_dead():
+            _stdout_closed()
         _report_failures(errors)
         raise SystemExit(1)
     return found
@@ -309,6 +567,7 @@ def routing_gate(totals: dict, min_accuracy: float) -> str | None:
 
 def cmd_structural(args: argparse.Namespace) -> int:
     """Structural checks over every skill folder, dataset, and reference."""
+    started = time.time()
     # Before the gate, not after it: a run that fails still has to say which
     # bar it was holding skills to. Printing this only on success would hide
     # exactly the case worth seeing -- a repo whose datasets are not required,
@@ -330,7 +589,109 @@ def cmd_structural(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    found = _structural_or_exit()
+    # Not `_structural_or_exit`: that one raises on the first failure, which is
+    # right for a turnstile in front of a paid run and wrong here. A run that
+    # found something is exactly the run whose record is worth keeping, so the
+    # findings are collected and the report is written before anything exits.
+    found, results, unreadable = _structural_results()
+
+    external = references.external_urls(found)
+    if args.external and checks.failed(results):
+        # Not fetched. On `origin/main` the gate raised before this sweep, so
+        # a repo that had already failed offline never paid for the network
+        # -- and it still should not: the run is going to exit 1 on what is
+        # above, and a reader fixing a broken link does not need a link-rot
+        # report they cannot act on yet. Recorded, because the alternative is
+        # a report that is silent about a flag the operator passed.
+        fetched = len(external)
+        results.append(
+            checks.CheckResult(
+                check="reference.external_url",
+                skill=None,
+                status=checks.INCOMPLETE,
+                message=(
+                    f"not checked -- `--external` was asked for, but the "
+                    f"offline checks above failed, so the {fetched} external "
+                    "URL(s) were not fetched. Fix those and run it again."
+                ),
+            )
+        )
+    elif args.external:
+        results += references.external_results(
+            found, exclude=cfg.excluded_urls, jobs=args.jobs
+        )
+        if unreadable:
+            # Some of the repo's prose never opened, so the URLs written in
+            # it were never extracted and never fetched. The sweep that did
+            # run answers for the files that were read and for no others,
+            # and "every external URL answered" is a claim about all of them.
+            shown = ", ".join(sorted(references.shown(path) for path in unreadable))
+            results.append(
+                checks.CheckResult(
+                    check="reference.external_url",
+                    skill=None,
+                    status=checks.INCOMPLETE,
+                    message=(
+                        "not checked -- the URLs that answered are only those "
+                        f"this run could read. {len(unreadable)} markdown "
+                        f"file(s) would not open: {shown}."
+                    ),
+                )
+            )
+        results = checks.fill(results, [("reference.external_url", None)])
+    else:
+        # Not a pass. Nobody fetched anything, and a record saying every URL
+        # answered would be a record of a question never asked.
+        results.append(
+            checks.not_requested(
+                "reference.external_url",
+                "`--external` fetches them over the network.",
+            )
+        )
+
+    failures = checks.failed(results)
+    markdown = references.markdown_files()
+    local = sum(1 for reference in found if reference.is_local)
+    meta = {
+        "root": str(cfg.root),
+        "skill_globs": list(cfg.skill_globs),
+        "doc_globs": list(cfg.doc_globs),
+        "skills": sorted(cfg.skills),
+        "external": bool(args.external),
+        "min_positive": cfg.min_positive,
+        "min_negative": cfg.min_negative,
+        "markdown_files": len(markdown),
+        "internal_references": local,
+        "external_urls": len(external),
+        "wall_time_s": round(time.time() - started, 1),
+        # Recorded the way routing and staleness record theirs: a run that
+        # overran says so in its own artifact, rather than in whatever log
+        # happened to catch it.
+        "timeout": args.timeout,
+        "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+    }
+
+    if failures:
+        summary = checks.summarize(results, meta)
+        _write_report(
+            summary, checks.render_markdown(summary), args, "structural", tolerant=True
+        )
+        # Flushed for the same reason the dataset bar above is: the failures
+        # go to stderr, which is unbuffered, and down a pipe the report would
+        # otherwise land after the failures it is meant to account for. If
+        # nobody is reading that pipe any more, the findings still are the
+        # point -- they go to stderr either way, and the exit code stands.
+        # Through the shared probe, not a narrower one of its own: the
+        # ways stdout can stop accepting writes are the same here as at
+        # the gate, and a second copy of the question drifted from the
+        # first the moment one of them learned a new answer.
+        if _stdout_is_dead():
+            _stdout_closed()
+        _report_failures(failures)
+        return 1
+
+    # Only now, because each of these reads the datasets again and would raise
+    # on a repo that just failed the checks above.
     skills = datasets.skills_with_datasets()
     # Extended datasets are checked regardless of --extended, so count them
     # here too rather than reporting fewer cases than were checked.
@@ -340,20 +701,11 @@ def cmd_structural(args: argparse.Namespace) -> int:
         f"[evals] OK: {len(cases)} case(s) across {len(skills)} skill(s) "
         f"plus {len(datasets.load_shared_negatives())} shared negative(s)."
     )
-    local = sum(1 for reference in found if reference.is_local)
-    external = references.external_urls(found)
     print(
         f"[evals] OK: {local} internal reference(s) across "
-        f"{len(references.markdown_files())} markdown file(s)."
+        f"{len(markdown)} markdown file(s)."
     )
-
     if args.external:
-        errors = references.external_errors(
-            found, exclude=cfg.excluded_urls, jobs=args.jobs
-        )
-        if errors:
-            _report_failures(errors)
-            return 1
         print(f"[evals] OK: {len(external)} external URL(s) answered.")
     elif external:
         print(
@@ -362,6 +714,10 @@ def cmd_structural(args: argparse.Namespace) -> int:
         )
 
     print(f"[evals] repo: {cfg.root}  skills: {', '.join(cfg.skill_globs)}")
+    summary = checks.summarize(results, meta)
+    _write_report(
+        summary, checks.render_markdown(summary), args, "structural", tolerant=True
+    )
     return _fail_if_expired() or 0
 
 
@@ -495,7 +851,10 @@ def _prepare_graded_run(
     if (code := _fail_if_expired()) is not None:
         raise SystemExit(code)
     selected = _selected_skills(args.skill)
-    _structural_or_exit(selected if scope is None else sorted(set(scope)))
+    _structural_or_exit(
+        selected if scope is None else sorted(set(scope)),
+        command=getattr(args, "command", ""),
+    )
     args.engine, subject = resolve_leg(
         getattr(args, "engine", None), getattr(args, "harness", None)
     )
@@ -1518,6 +1877,22 @@ def build_parser() -> argparse.ArgumentParser:
             "at a time goes to any one host, whatever this is set to. "
             f"Default: {references.DEFAULT_JOBS}."
         ),
+    )
+    # Where the record goes. The graded commands get these from
+    # `_add_graded_arguments`, which structural has no other use for -- it
+    # takes no model, no engine and no effort.
+    structural_parser.add_argument(
+        "--output",
+        default="",
+        help=(
+            "Write the JSON report here. Default: "
+            ".skillscope/runs/structural-<timestamp>.json."
+        ),
+    )
+    structural_parser.add_argument(
+        "--summary",
+        default="",
+        help="Write the markdown report here (defaults to $GITHUB_STEP_SUMMARY when set).",
     )
     _add_timeout_argument(structural_parser)
     structural_parser.set_defaults(handler=cmd_structural)

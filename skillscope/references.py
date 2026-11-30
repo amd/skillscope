@@ -37,6 +37,7 @@ standard library only.
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 import urllib.error
@@ -47,9 +48,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, deadline
+from . import checks, config, deadline
+from .checks import CheckResult
 
 MARKDOWN_SUFFIXES = (".md", ".markdown")
+
+# The two checks every markdown file in scope is asked, named so a report can
+# say which of them ran against which skill.
+INTERNAL_CHECKS = ("reference.internal_target", "reference.internal_anchor")
 
 # Reachable enough. 2xx is the answer we want; 429 means the host is there and
 # rate-limiting us, which says nothing about the reference.
@@ -141,8 +147,13 @@ class Reference:
         return not parts.scheme and not parts.netloc and bool(parts.path or parts.fragment)
 
 
-def markdown_files(skills: list[str] | None = None) -> list[Path]:
-    """Every markdown file the reference checks read, in a stable order.
+def markdown_owners(skills: list[str] | None = None) -> dict[Path, str | None]:
+    """Every markdown file the reference checks read, mapped to its skill.
+
+    ``None`` for a file ``--docs`` named, which belongs to the repo rather
+    than to any one skill. Insertion order is the stable order a report lists
+    them in, and the first owner of a file wins -- a skill nested inside
+    another's folder is still that skill's.
 
     Given `skills`, only those skills' folders are read, and ``--docs`` is
     left out with them: a run narrowed to one skill is gated on that skill's
@@ -154,20 +165,37 @@ def markdown_files(skills: list[str] | None = None) -> list[Path]:
         if skills is None
         else {name: cfg.skill_path(name) for name in sorted(set(skills))}
     )
-    found: list[Path] = []
-    for _, folder in sorted(folders.items()):
-        found.extend(
-            path
-            for path in sorted(folder.rglob("*"))
-            if path.suffix.lower() in MARKDOWN_SUFFIXES and path.is_file()
-        )
+    found: dict[Path, str | None] = {}
+    # Which folder each file was claimed from, so a nearer one can take it.
+    claimed: dict[Path, Path] = {}
+    # Alphabetical, because this order is the order the reference scan walks
+    # the repo in and so the order findings reach stderr. Reassigning a key
+    # already in the dict keeps its position, so ownership can change below
+    # without that order changing with it.
+    for name, folder in sorted(folders.items()):
+        resolved = folder.resolve()
+        for path in sorted(folder.rglob("*")):
+            if path.suffix.lower() not in MARKDOWN_SUFFIXES or not path.is_file():
+                continue
+            # The nearest enclosing skill owns the file, which is what the
+            # docstring above has always promised. First-wins gave it to
+            # whichever skill sorted first instead, so a skill nested in
+            # another's folder had its findings filed under its neighbour --
+            # a `skill` field naming a skill whose file it is not.
+            held = claimed.get(path)
+            if held is None or len(resolved.parts) > len(held.parts):
+                found[path] = name
+                claimed[path] = resolved
     for pattern in cfg.doc_globs if skills is None else ():
-        found.extend(
-            path
-            for path in sorted(cfg.root.glob(pattern))
-            if path.suffix.lower() in MARKDOWN_SUFFIXES and path.is_file()
-        )
-    return list(dict.fromkeys(found))
+        for path in sorted(cfg.root.glob(pattern)):
+            if path.suffix.lower() in MARKDOWN_SUFFIXES and path.is_file():
+                found.setdefault(path, None)
+    return found
+
+
+def markdown_files(skills: list[str] | None = None) -> list[Path]:
+    """Every markdown file the reference checks read, in a stable order."""
+    return list(markdown_owners(skills))
 
 
 def _prose_lines(text: str) -> list[tuple[int, str]]:
@@ -222,12 +250,20 @@ def _targets(line: str) -> list[str]:
 
 
 def collect(
-    files: list[Path] | None = None, *, skills: list[str] | None = None
+    files: list[Path] | None = None,
+    *,
+    skills: list[str] | None = None,
+    unreadable: list[Path] | None = None,
 ) -> list[Reference]:
     """Every reference in `files`, deduplicated per file, line, and target.
 
     Without `files`, the markdown :func:`markdown_files` finds, narrowed to
     `skills` when a caller only wants those skills held to the bar.
+
+    `unreadable` collects the files that would not open, the way
+    ``datasets.load_dataset`` collects its problems. A caller that passes one
+    can say the reference checks over those files were not made; a caller that
+    does not gets the old behaviour, which is to carry on over the rest.
     """
     found: list[Reference] = []
     seen: set[tuple[Path, int, str]] = set()
@@ -235,9 +271,12 @@ def collect(
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
-            # Unreadable markdown is not this check's story to tell, and
-            # refusing to run over the rest of the repo because of one file
-            # would hide every real broken reference behind it.
+            # Refusing to run over the rest of the repo because of one file
+            # would hide every real broken reference behind it. But a file
+            # nobody could read is not a file with no broken references in it,
+            # and a caller holding a report open needs to be told which.
+            if unreadable is not None:
+                unreadable.append(path)
             continue
         for number, line in _prose_lines(text):
             for target in _targets(line):
@@ -302,10 +341,119 @@ def _where(path: Path, line: int) -> str:
 
 
 def internal_errors(found: list[Reference]) -> list[str]:
-    """Local references that resolve to nothing, as human-readable strings."""
+    """Local references that resolve to nothing, as human-readable strings.
+
+    The failing half of :func:`internal_results`.
+    """
+    return checks.failed(internal_results(found))
+
+
+
+def results(
+    found: list[Reference],
+    *,
+    skills: list[str] | None = None,
+    unreadable: list[Path] | None = None,
+) -> list[CheckResult]:
+    """A record for every reference check this run made, passed or not.
+
+    `unreadable` is what :func:`collect` could not open. Those files make the
+    checks over them unanswerable rather than clean: a skill whose markdown
+    nobody could read has no broken references only in the sense that nobody
+    looked, and recording that as a pass is the exact failure this record
+    exists to prevent.
+
+    External URLs are not here: they are fetched only when asked for, and what
+    to record about a check nobody asked for is the caller's to say. See
+    :func:`external_results`.
+    """
+    owners = markdown_owners(skills)
+    records = list(internal_results(found, skills))
     root = config.active().root
-    errors: list[str] = []
+    for path in unreadable or ():
+        where = _shown(path, root)
+        records += [
+            CheckResult(
+                check=check,
+                skill=owners.get(path),
+                status=checks.INCOMPLETE,
+                message=f"{where}: not checked -- the file could not be read.",
+                file=where,
+            )
+            for check in INTERNAL_CHECKS
+        ]
+
+    expected: list[tuple[str, str | None]] = []
+    for owner in dict.fromkeys(owners.values()):
+        expected += [(check, owner) for check in INTERNAL_CHECKS]
+    return checks.fill(records, expected)
+
+
+def _owner(
+    reference: Reference,
+    cache: dict[Path, str | None],
+    scope: list[str] | None = None,
+) -> str | None:
+    """The skill whose folder holds the file this reference was written in.
+
+    ``None`` for a repo's own prose, which is what ``--docs`` adds. Worked out
+    from the path rather than carried on the Reference so that a caller who
+    assembled its own file list -- a test, or a narrowed run -- still gets the
+    attribution right.
+
+    `scope` narrows the candidates to the skills the run was asked about. It
+    matters where one skill's folder sits inside another's: a run scoped to
+    the inner skill would otherwise file its findings under the outer one,
+    which `markdown_owners` never put in scope. That produced a record whose
+    `skill` named a skill the run never checked, a fabricated pass for that
+    skill, and a `per_skill` section contradicting the report's own `meta`.
+    """
+    if reference.source in cache:
+        return cache[reference.source]
+    # The path as the scan walked it, not its target. `markdown_owners`
+    # keys on the unresolved path -- that is what `rglob` hands it -- and
+    # it is the one that decides which `(check, skill)` pairs a run
+    # expects. Resolving here made the two disagree about a symlinked
+    # file: the finding was filed under no skill while the skill whose
+    # folder holds the link was recorded as passing, in the same report.
+    source = reference.source
+    folders = config.active().skills
+    if scope is not None:
+        wanted = set(scope)
+        folders = {name: path for name, path in folders.items() if name in wanted}
+    # The nearest enclosing skill, matching `markdown_owners`. Taking the
+    # first match in alphabetical order instead made the two disagree, and
+    # the one that decides which pairs a run expects is the other one.
+    owner = None
+    nearest = -1
+    for name, folder in sorted(folders.items()):
+        try:
+            source.relative_to(folder)
+        except ValueError:
+            continue
+        if len(folder.parts) > nearest:
+            owner, nearest = name, len(folder.parts)
+    cache[reference.source] = owner
+    return owner
+
+
+def internal_results(
+    found: list[Reference], skills: list[str] | None = None
+) -> list[CheckResult]:
+    """Local references that resolve to nothing, with where they were written.
+
+    Failures, plus the anchors that could not be answered because the file
+    they point into would not open. Everything else is left to
+    :func:`checks.fill`. ``Reference`` has always carried the file, the line
+    and the target; the old string return formatted them into a sentence and
+    threw the parts away, which is why a report could say what was wrong but
+    not where.
+    """
+    root = config.active().root
+    errors: list[CheckResult] = []
     cache: dict[Path, set[str] | None] = {}
+    owners: dict[Path, str | None] = {}
+    attribute = functools.partial(_result, scope=skills)
 
     for reference in found:
         if not reference.is_local:
@@ -325,9 +473,43 @@ def internal_errors(found: list[Reference]) -> list[str]:
 
         if not target.exists():
             errors.append(
-                f"{_where(reference.source, reference.line)}: `{reference.target}` "
-                f"points at `{_shown(target, root)}`, which does not exist."
+                attribute(
+                    "reference.internal_target",
+                    reference,
+                    owners,
+                    f"{_where(reference.source, reference.line)}: `{reference.target}` "
+                    f"points at `{_shown(target, root)}`, which does not exist.",
+                )
             )
+            if (
+                fragment
+                and not _LINE_ANCHOR.match(fragment)
+                and target.suffix.lower() in MARKDOWN_SUFFIXES
+            ):
+                # The link carried a heading anchor and there is no file to
+                # look for it in, so that question went unanswered. Only the
+                # broken link was recorded here, which left `checks.fill` to
+                # write the anchor down as resolved -- and in a repo whose
+                # only anchor is this one, the report said every anchor
+                # resolved on the strength of having resolved none.
+                #
+                # Only where the target would have been read at all. A
+                # fragment on a `.png`, or on a directory, is the host's
+                # business and is skipped even when the target is there --
+                # so recording it as unanswered claims a question this
+                # harness never asks, and the spurious record would take a
+                # genuinely resolving anchor's pass down with it.
+                errors.append(
+                    attribute(
+                        "reference.internal_anchor",
+                        reference,
+                        owners,
+                        f"{_where(reference.source, reference.line)}: not checked "
+                        f"-- `{reference.target}` names a heading in "
+                        f"`{_shown(target, root)}`, which does not exist.",
+                        status=checks.INCOMPLETE,
+                    )
+                )
             continue
 
         if not fragment or _LINE_ANCHOR.match(fragment):
@@ -342,16 +524,77 @@ def internal_errors(found: list[Reference]) -> list[str]:
             except (OSError, UnicodeDecodeError):
                 cache[target] = None
         available = cache[target]
-        if available is not None and fragment not in available:
+        if available is None:
+            # The file is there but would not open, so which headings it
+            # declares is unknown. `collect`'s `unreadable` list does not
+            # cover this: it sees the files this run read as sources, and a
+            # link can point at a file outside the scanned scope entirely.
+            # Carrying on quietly recorded the anchor check as passed for a
+            # file nobody could read, which is the one claim this record
+            # exists to stop a green run making.
             errors.append(
-                f"{_where(reference.source, reference.line)}: `{reference.target}` "
-                f"points at a heading `#{fragment}` that "
-                f"`{_shown(target, root)}` does not have."
+                attribute(
+                    "reference.internal_anchor",
+                    reference,
+                    owners,
+                    f"{_where(reference.source, reference.line)}: not checked "
+                    f"-- `{reference.target}` points into "
+                    f"`{_shown(target, root)}`, which could not be read.",
+                    status=checks.INCOMPLETE,
+                )
+            )
+            continue
+        if fragment not in available:
+            errors.append(
+                attribute(
+                    "reference.internal_anchor",
+                    reference,
+                    owners,
+                    f"{_where(reference.source, reference.line)}: `{reference.target}` "
+                    f"points at a heading `#{fragment}` that "
+                    f"`{_shown(target, root)}` does not have.",
+                )
             )
     return errors
 
 
+def _result(
+    check: str,
+    reference: Reference,
+    owners: dict[Path, str | None],
+    message: str,
+    *,
+    status: str = checks.FAILED,
+    scope: list[str] | None = None,
+) -> CheckResult:
+    """One reference's record, with the file and line it was written on."""
+    return CheckResult(
+        check=check,
+        skill=_owner(reference, owners, scope),
+        status=status,
+        message=message,
+        file=_shown(reference.source, config.active().root),
+        line=reference.line,
+    )
+
+
+def shown(path: Path) -> str:
+    """`path` as the repo under test sees it, for a message or a record."""
+    return _shown(path, config.active().root)
+
+
 def _shown(path: Path, root: Path) -> str:
+    """`path` as the repo sees it, measured without following links.
+
+    `_where`, which builds the sentence, does not resolve either, so a
+    symlinked file used to be named two ways in one record: `file` said
+    where the link pointed and `message` said where the link is. The scan
+    walked the link, so the link is the honest answer in both.
+    """
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        pass
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
@@ -367,7 +610,31 @@ def external_errors(
     retries: int = DEFAULT_RETRIES,
     probe: Callable[[str], str] | None = None,
 ) -> list[str]:
+    """URLs nobody answered for, as human-readable strings.
+
+    The failing half of :func:`external_results`.
+    """
+    return checks.failed(
+        external_results(
+            found, exclude=exclude, jobs=jobs, timeout=timeout, retries=retries, probe=probe
+        )
+    )
+
+
+def external_results(
+    found: list[Reference],
+    *,
+    exclude: tuple[str, ...] | list[str] = (),
+    jobs: int = DEFAULT_JOBS,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    retries: int = DEFAULT_RETRIES,
+    probe: Callable[[str], str] | None = None,
+) -> list[CheckResult]:
     """URLs nobody answered for, reported once each with where they came from.
+
+    Recorded repo-wide rather than per skill: one URL is often written in
+    several skills, and a record filed under one of them would say link rot
+    was that skill's doing.
 
     `probe` answers "" for a reachable URL and a reason otherwise. It is a
     parameter so the tests can grade this logic without a network, which is
@@ -375,16 +642,41 @@ def external_errors(
     """
     patterns = [re.compile(pattern) for pattern in exclude]
     grouped: dict[str, list[Reference]] = {}
+    skipped: set[str] = set()
     for reference in found:
         if not reference.is_external:
             continue
         url = reference.url
         if any(pattern.search(url) for pattern in patterns):
+            skipped.add(url)
             continue
         grouped.setdefault(url, []).append(reference)
 
+    # Every URL `--exclude-url` took out, whether it took all of them or
+    # some. "Every external URL answered" is a claim about all of them, and
+    # an excluded one was not asked -- so the record has to say how many
+    # went unasked rather than let `fill` count them as answered. The
+    # all-excluded case is the same fact with nothing left over, not a
+    # different one.
+    withdrawn = (
+        [
+            CheckResult(
+                check="reference.external_url",
+                skill=None,
+                status=checks.INCOMPLETE,
+                message=(
+                    f"not checked -- {len(skipped)} external URL(s) are "
+                    "excluded by `--exclude-url` and were not fetched: "
+                    f"{', '.join(sorted(skipped))}."
+                ),
+            )
+        ]
+        if skipped
+        else []
+    )
+
     if not grouped:
-        return []
+        return withdrawn
 
     def check_url(url: str) -> str:
         wait = timeout
@@ -412,14 +704,26 @@ def external_errors(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         checked = [pair for batch in pool.map(check_host, hosts.values()) for pair in batch]
 
-    errors: list[str] = []
+    errors: list[CheckResult] = list(withdrawn)
     for url, detail in sorted(checked):
         if not detail:
             continue
         seen = ", ".join(
             _where(reference.source, reference.line) for reference in grouped[url]
         )
-        errors.append(f"{url} is unreachable ({detail}). Referenced from: {seen}.")
+        first = grouped[url][0]
+        errors.append(
+            CheckResult(
+                check="reference.external_url",
+                skill=None,
+                status=checks.FAILED,
+                message=f"{url} is unreachable ({detail}). Referenced from: {seen}.",
+                # The first place it is written. The sentence names them all;
+                # the fields name one, so an editor has somewhere to open.
+                file=_shown(first.source, config.active().root),
+                line=first.line,
+            )
+        )
     return errors
 
 

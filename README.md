@@ -90,7 +90,10 @@ You may also choose to customize or even disable some tests if you prefer it. Se
 
 `--help` on any of them is the reference. Reports go to stdout as markdown, to
 `$GITHUB_STEP_SUMMARY` under Actions, and to JSON under `.skillscope/runs/` in
-the repo under test — worth adding to `.gitignore`.
+the repo under test — worth adding to `.gitignore`. Every command writes one,
+whether it passed or failed; what `structural` records is
+[one entry per check](docs/usage.md#what-a-run-records), including the checks
+it could not make.
 
 ## Docs
 
