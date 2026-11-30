@@ -1,0 +1,8 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+# Generated files, marked so GitHub collapses their diffs in pull requests:
+# each is rewritten by its generator, which is where its content is decided.
+THIRD_PARTY_NOTICES.txt linguist-generated
+tools/notices/requirements.txt linguist-generated
