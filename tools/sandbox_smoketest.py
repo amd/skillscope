@@ -46,8 +46,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from skillscope import config, datasets  # noqa: E402
-from skillscope.engine import behavioral, sandbox as sandbox_spec  # noqa: E402
+from skillgauge import config, datasets  # noqa: E402
+from skillgauge.engine import behavioral, sandbox as sandbox_spec  # noqa: E402
 
 # Never reached -- the stub solver returns before anything generates -- but
 # `eval()` requires a model, and this is the one that cannot bill anybody.
@@ -81,7 +81,7 @@ def prerequisites_solver(skill: str):
     from inspect_ai.agent import agent
     from inspect_ai.util import sandbox
 
-    from skillscope.engine import prerequisites, tools
+    from skillgauge.engine import prerequisites, tools
 
     def make_agent(env: dict[str, str]):
         @agent
@@ -161,7 +161,7 @@ def main() -> int:
     if args.expect_sandbox and provider != args.expect_sandbox:
         fail(
             f"expected the {args.expect_sandbox!r} sandbox, got {provider!r}. "
-            f"Check SKILLSCOPE_SANDBOX and the platform detection -- an "
+            f"Check SKILLGAUGE_SANDBOX and the platform detection -- an "
             f"unsandboxed run passes every check below for the wrong reason."
         )
 
@@ -188,7 +188,7 @@ def main() -> int:
             ),
         ),
         model=MODEL,
-        log_dir=str(Path(".skillscope") / "logs"),
+        log_dir=str(Path(".skillgauge") / "logs"),
         log_realtime=behavioral.realtime_logging(),
         display="plain",
     )

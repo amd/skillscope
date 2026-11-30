@@ -16,7 +16,7 @@ means nothing until you know how much one engine differs from itself.
 **Does it pay for itself?** Wall clock and tokens per run, from the report
 `meta` both engines now populate.
 
-Runs through the `skillscope` CLI rather than importing either engine, so what
+Runs through the `skillgauge` CLI rather than importing either engine, so what
 is measured is what CI executes.
 
     tools/benchmark_engines.py routing --routing-room my-skill --noise
@@ -54,7 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Taken from the CLI rather than restated, so a new engine is offered here the
 # moment it is offered there.
-from skillscope.cli import ENGINES  # noqa: E402
+from skillgauge.cli import ENGINES  # noqa: E402
 
 AGREE = "agree"
 NEW_PASSES = "only the candidate passes"
@@ -65,7 +65,7 @@ def run_leg(leg: str, engine: str, passthrough: list[str], label: str) -> dict:
     """Run one leg on one engine and return its JSON report."""
     out = Path(tempfile.mkdtemp(prefix="benchmark-")) / f"{label}.json"
     cmd = [
-        sys.executable, "-m", "skillscope", leg,
+        sys.executable, "-m", "skillgauge", leg,
         "--engine", engine, "--output", str(out), *passthrough,
     ]
     print(f"[benchmark] {label}: {' '.join(cmd)}", flush=True)
@@ -261,7 +261,7 @@ def refuse_unrunnable_pair(parser, args) -> None:
 
 def cli_routing_engines() -> tuple[str, ...]:
     """The engines the CLI will actually run a routing leg on."""
-    from skillscope.cli import ROUTING_ENGINES
+    from skillgauge.cli import ROUTING_ENGINES
 
     return ROUTING_ENGINES
 

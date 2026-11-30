@@ -26,8 +26,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from skillscope import harness, routing
-from skillscope.engine import no_sandbox
+from skillgauge import harness, routing
+from skillgauge.engine import no_sandbox
 
 FIXTURES = Path(__file__).parent / "fixtures" / "harness"
 
@@ -510,7 +510,7 @@ class TestTheEngineRunsACaseWithAnotherHarness(unittest.TestCase):
             import inspect_ai  # noqa: F401
         except ImportError:
             self.skipTest("needs inspect_ai")
-        from skillscope.engine import sandbox as engine_sandbox
+        from skillgauge.engine import sandbox as engine_sandbox
 
         env = mock.patch.dict(os.environ, {engine_sandbox.SANDBOX_ENV: "local"})
         env.start()

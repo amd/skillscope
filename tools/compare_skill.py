@@ -36,7 +36,7 @@ from claude_eval import (  # noqa: E402
     runs_dir,
 )
 
-from skillscope import config  # noqa: E402
+from skillgauge import config  # noqa: E402
 
 # (key, human label, value format string). Keys that aren't on EvalResult
 # directly (e.g. duration_s) are derived in ``to_metrics``.
@@ -243,7 +243,7 @@ def main() -> None:
         "--output",
         help=(
             "Path for the comparison JSON report. Default: "
-            ".skillscope/runs/<timestamp>-compare-<skill>.json. "
+            ".skillgauge/runs/<timestamp>-compare-<skill>.json. "
             "Pass '' to skip writing a report file."
         ),
     )

@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/ruff-action@v3
         with:
-          args: check --select F401,F841 skillscope tests tools
+          args: check --select F401,F841 skillgauge tests tools
 
   unit:
     name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -86,13 +86,14 @@ jobs:
         with:
           python-version: "3.12"
           # inspect-ai pulls in the order of eighty packages, so the download
-          # is most of this step. Keyed on pyproject, which is where the extra
-          # is declared and the only thing that changes what gets installed.
+          # is most of this step. Keyed on pyproject, which is where the
+          # dependencies are declared and the only thing that changes what
+          # gets installed.
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - name: Install with the inspect extra
-        run: python -m pip install --upgrade pip && python -m pip install ".[inspect]"
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install .
 
       # The case seeds a file and expects that same file. Nothing an agent
       # does can satisfy it and nothing an agent does can break it, so what
@@ -211,7 +212,7 @@ jobs:
 
           ## Owner
 
-          The skillscope selftest.
+          The skillgauge selftest.
 
           ## License
 
@@ -258,7 +259,7 @@ jobs:
           declared = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject).group(1)
           reported = os.environ["REPORTED"]
           assert reported == declared, f"ran {reported!r}, but this checkout is {declared!r}"
-          print(f"skillscope {reported}, from this checkout.")
+          print(f"skillgauge {reported}, from this checkout.")
 
       # This repo has no skills, so what is left is its own prose -- which is
       # exactly the half a harness for checking references should not be

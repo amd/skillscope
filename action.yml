@@ -2,21 +2,21 @@
 #
 # SPDX-License-Identifier: MIT
 
-name: skillscope
+name: skillgauge
 description: >-
-  Run one skillscope command against the calling repository, from this
+  Run one skillgauge command against the calling repository, from this
   action's own checkout.
 
 # Pin the tag you want to run, the same way you pin the reusable workflow:
 #
-#   - uses: amd/skillscope@v0.1.3
+#   - uses: amd/skillgauge@v0.2.0
 #
 # The Python in that checkout is the harness. There is no second version to
 # resolve, and nothing here fetches a different ref.
 
 inputs:
   command:
-    description: 'The skillscope subcommand: structural, routing, behavioral, staleness, select, list-skills, template.'
+    description: 'The skillgauge subcommand: structural, routing, behavioral, staleness, select, list-skills, template.'
     required: true
   args:
     description: "Further arguments for the subcommand, shell-quoted."
@@ -61,12 +61,12 @@ inputs:
 outputs:
   version:
     description: "The harness version that ran, read from the checkout it ran from."
-    value: ${{ steps.skillscope.outputs.version }}
+    value: ${{ steps.skillgauge.outputs.version }}
   stdout:
     description: >-
       The last line of the command's output. For `select` that is the plan
       JSON; other commands report through the step summary.
-    value: ${{ steps.skillscope.outputs.stdout }}
+    value: ${{ steps.skillgauge.outputs.stdout }}
 
 runs:
   using: composite
@@ -112,21 +112,21 @@ runs:
 
     # One step, in Python, because the same launcher runs on Linux, Windows,
     # and macOS runners and a shell script would need three of itself.
-    - name: Run skillscope
-      id: skillscope
+    - name: Run skillgauge
+      id: skillgauge
       shell: python
       env:
-        SKILLSCOPE_COMMAND: ${{ inputs.command }}
-        SKILLSCOPE_ARGS: ${{ inputs.args }}
-        SKILLSCOPE_REPO: ${{ inputs.repo }}
-        SKILLSCOPE_SKILLS: ${{ inputs.skills }}
-        SKILLSCOPE_STDIN: ${{ inputs.stdin }}
-        SKILLSCOPE_ACTION_PATH: ${{ github.action_path }}
+        SKILLGAUGE_COMMAND: ${{ inputs.command }}
+        SKILLGAUGE_ARGS: ${{ inputs.args }}
+        SKILLGAUGE_REPO: ${{ inputs.repo }}
+        SKILLGAUGE_SKILLS: ${{ inputs.skills }}
+        SKILLGAUGE_STDIN: ${{ inputs.stdin }}
+        SKILLGAUGE_ACTION_PATH: ${{ github.action_path }}
       run: |
         import os
         import runpy
         import sys
 
-        launcher = os.path.join(os.environ["SKILLSCOPE_ACTION_PATH"], "bootstrap", "launch.py")
+        launcher = os.path.join(os.environ["SKILLGAUGE_ACTION_PATH"], "bootstrap", "launch.py")
         sys.argv = [launcher]
         runpy.run_path(launcher, run_name="__main__")

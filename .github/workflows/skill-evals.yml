@@ -16,7 +16,7 @@ name: skill-evals
 #
 #   jobs:
 #     skill-evals:
-#       uses: amd/skillscope/.github/workflows/skill-evals.yml@v0.1.3
+#       uses: amd/skillgauge/.github/workflows/skill-evals.yml@v0.2.0
 #       secrets: inherit
 #       with:
 #         skill_globs: skills/*
@@ -28,7 +28,7 @@ name: skill-evals
 # half of the same decision into a second file only adds a place for the two to
 # disagree.
 #
-# Every *decision* is delegated to the `skillscope` CLI, because a decision made
+# Every *decision* is delegated to the `skillgauge` CLI, because a decision made
 # in YAML cannot be tested and cannot be run locally. What is left here is job
 # topology, which is the one thing that has to be YAML.
 #
@@ -62,13 +62,13 @@ name: skill-evals
 # (`federation_rule_id`, or `scoped_federation_rule_id` for the gated pool). The
 # job then trades its own GitHub OIDC token for a short-lived Anthropic one, and
 # there is no secret in the exchange to leak or rotate. Which way a leg
-# authenticates is decided in skillscope/credentials.py, not here.
+# authenticates is decided in skillgauge/credentials.py, not here.
 #
 # The `uses:` pin on this workflow is the harness that runs. GitHub does not
-# let a reusable workflow interpolate that pin into `uses: amd/skillscope@...`,
+# let a reusable workflow interpolate that pin into `uses: amd/skillgauge@...`,
 # so each job checks out this repository at `job.workflow_sha` (the commit the
 # caller referenced) and runs the composite action from that tree. Pinning
-# `@v0.1.3` grades with v0.1.3, `@main` grades with main, and a branch grades
+# `@v0.2.0` grades with v0.2.0, `@main` grades with main, and a branch grades
 # with that branch -- so there is no release ritual and nothing to keep in step.
 
 on:
@@ -114,7 +114,7 @@ on:
       min_positive:
         description: >-
           Evaluations a skill needs with `skill_should_trigger: true`. Blank
-          uses skillscope's own default. Zero for both this and min_negative
+          uses skillgauge's own default. Zero for both this and min_negative
           means a skill need not ship a dataset at all, which is how a
           catalogue adopts these checks before it has written one. It lives
           here, in the workflow, because the bar a skill is measured against is
@@ -124,7 +124,7 @@ on:
       min_negative:
         description: >-
           Evaluations a skill needs with `skill_should_trigger: false`. Blank
-          uses skillscope's own default. See min_positive.
+          uses skillgauge's own default. See min_positive.
         type: string
         default: ""
       skill_files:
@@ -350,19 +350,19 @@ jobs:
           # and diff what the pull request changed from there.
           fetch-depth: 0
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       # Repeated wherever a repo also gates on the structural checks, because
       # the two workflows can be scheduled in either order and an expensive run
       # should never start against a broken dataset. External URLs are left to
       # the job below; everything here is offline and deterministic.
       - name: Check every skill's structure
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: structural
           # `!= ''` rather than the bare truthiness the inputs above use:
@@ -452,7 +452,7 @@ jobs:
 
       - name: Select what to run
         id: select
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: select
           args: ${{ steps.how.outputs.args }}
@@ -511,15 +511,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Fetch every external reference
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: structural
           args: >-
@@ -543,12 +543,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -567,10 +567,10 @@ jobs:
           FEDERATION_SERVICE_ACCOUNT_ID: ${{ inputs.federation_service_account_id }}
           FEDERATION_WORKSPACE_ID: ${{ inputs.federation_workspace_id }}
           FEDERATION_AUDIENCE: ${{ inputs.federation_audience }}
-        run: python .skillscope-action/skillscope/credentials.py
+        run: python .skillgauge-action/skillgauge/credentials.py
 
       - name: Run the routing eval
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: routing
           # By default a wrong routing decision fails this job, the same way a
@@ -623,12 +623,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -647,10 +647,10 @@ jobs:
           FEDERATION_SERVICE_ACCOUNT_ID: ${{ inputs.federation_service_account_id }}
           FEDERATION_WORKSPACE_ID: ${{ inputs.federation_workspace_id }}
           FEDERATION_AUDIENCE: ${{ inputs.federation_audience }}
-        run: python .skillscope-action/skillscope/credentials.py
+        run: python .skillgauge-action/skillgauge/credentials.py
 
       - name: Run behavioral cases for ${{ matrix.skill }}
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: behavioral
           args: >-
@@ -682,12 +682,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -707,10 +707,10 @@ jobs:
           FEDERATION_SERVICE_ACCOUNT_ID: ${{ inputs.scoped_federation_service_account_id }}
           FEDERATION_WORKSPACE_ID: ${{ inputs.scoped_federation_workspace_id }}
           FEDERATION_AUDIENCE: ${{ inputs.federation_audience }}
-        run: python .skillscope-action/skillscope/credentials.py
+        run: python .skillgauge-action/skillgauge/credentials.py
 
       - name: Run behavioral cases for ${{ matrix.skill }}
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: behavioral
           args: >-

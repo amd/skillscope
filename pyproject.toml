@@ -3,17 +3,31 @@
 # SPDX-License-Identifier: MIT
 
 [build-system]
-requires = ["setuptools>=68"]
+# 77 for the SPDX `license` string below.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "skillscope"
-version = "0.1.3"
+name = "skillgauge"
+version = "0.2.0"
 description = "Routing and behavioral test harness for agent skills."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Advanced Micro Devices, Inc." }]
+keywords = ["agent-skills", "evals", "claude-code", "copilot", "testing", "llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
 
 # Every engine runs under inspect_ai, so it is required rather than optional.
 #
@@ -43,19 +57,21 @@ dependencies = [
     "anthropic>=0.40",
 ]
 
-[project.optional-dependencies]
-# Kept as a name so `skillscope[inspect]` in a downstream workflow or a pinned
-# requirements file keeps resolving. It adds nothing now.
-inspect = []
+[project.urls]
+Homepage = "https://github.com/amd/skillgauge"
+Documentation = "https://github.com/amd/skillgauge/blob/main/docs/usage.md"
+Issues = "https://github.com/amd/skillgauge/issues"
+Source = "https://github.com/amd/skillgauge"
 
+[project.optional-dependencies]
 # For a runner that has podman rather than docker. The provider registers
 # itself through an `inspect_ai` entry point, so installing it is the whole
-# setup; `SKILLSCOPE_SANDBOX=podman` then selects it.
-podman = ["skillscope[inspect]", "inspect-podman"]
+# setup; `SKILLGAUGE_SANDBOX=podman` then selects it.
+podman = ["inspect-podman"]
 
 # The Claude Code verification leg (`--engine claude-code`). Kept out of the
-# `inspect` extra because it is a reporting-only cross-check, not something a
-# graded run needs -- and because it only works on a POSIX guest.
+# required dependencies because it is a reporting-only cross-check, not
+# something a graded run needs -- and because it only works on a POSIX guest.
 #
 # 0.2.71 for `claude_code(effort=)`. Not cosmetic: without it this leg runs at
 # the model's default reasoning effort while every other leg runs at the one it
@@ -63,13 +79,15 @@ podman = ["skillscope[inspect]", "inspect-podman"]
 # raises `TypeError: Unexpected keyword argument(s): effort`, and a runner that
 # already had it satisfied the old floor and never upgraded -- so the trial
 # installed a version that could not run the leg.
-verify = ["skillscope[inspect]", "inspect-swe>=0.2.71"]
+verify = ["inspect-swe>=0.2.71"]
 
 [project.scripts]
-skillscope = "skillscope.cli:main"
+skillgauge = "skillgauge.cli:main"
+# No `skillscope` command or import alias: an unrelated project owns that name
+# on PyPI, and installing both would let each overwrite the other's files.
 
 [tool.setuptools]
-packages = ["skillscope", "skillscope.engine", "skillscope.harness"]
+packages = ["skillgauge", "skillgauge.engine", "skillgauge.harness"]
 
 [tool.setuptools.package-data]
-skillscope = ["data/*.json", "schema/*.json"]
+skillgauge = ["data/*.json", "schema/*.json"]
