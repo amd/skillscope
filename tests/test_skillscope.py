@@ -44,6 +44,7 @@ import skillscope
 from skillscope import (
     agent,
     behavior,
+    checks,
     cli,
     config,
     credentials,
@@ -86,13 +87,13 @@ def parse(
     payload: dict, skill: str | None = "demo-skill", extended: bool = False
 ) -> tuple[list, list[str]]:
     """Run the dataset parser over an in-memory payload."""
-    errors: list[str] = []
+    errors: list[datasets.CheckResult] = []
     with tempfile.TemporaryDirectory() as tmp:
         name = "extended_evals.json" if extended else "evals.json"
         source = Path(tmp) / name
         source.write_text(json.dumps(payload), encoding="utf-8")
         cases = datasets._parse_cases(payload, skill, source, errors, extended)
-    return cases, errors
+    return cases, [problem.message for problem in errors]
 
 
 def triggers(**case) -> dict:
@@ -2119,6 +2120,2854 @@ class TestARepoWhereNoSkillWasFound(unittest.TestCase):
         repo = Repo(self)
         repo.activate(docs="*.md")
         self.assertEqual(structure.errors(), [])
+
+
+class TestAStructuralRunLeavesARecord(unittest.TestCase):
+    """What a structural run writes down, which used to be nothing at all.
+
+    Routing and behavioral have always left one JSON file per run under
+    `.skillscope/runs/`. Structural left prose on stderr when it failed and
+    silence when it passed, so nothing could be rendered, aggregated, or
+    compared against the run before it.
+
+    The three statuses are the point. `failed` is everything the old
+    `list[str]` carried. `passed` is what a clean run could not say. And
+    `incomplete` is what neither could: a check that got no answer, as against
+    one that found nothing -- which is the only way a green run can lie.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.skill("beta", dataset=tier0_dataset("beta"))
+        self.repo.activate()
+
+    def run_structural(self, *argv) -> tuple[int, str, str]:
+        """`skillscope structural`, with its two streams captured."""
+        args = cli.build_parser().parse_args(["structural", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.cmd_structural(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def report_dict(self, *argv) -> tuple[int, dict]:
+        """`skillscope structural`, with its record parsed."""
+        output = self.repo.root / "parsed.json"
+        code, _, _ = self.run_structural("--output", str(output), *argv)
+        return code, json.loads(output.read_text(encoding="utf-8"))
+
+    def reports(self) -> list[Path]:
+        return sorted((self.repo.root / cli.RUNS_DIRNAME).glob("structural-*.json"))
+
+    def gate_reports(self) -> list[Path]:
+        return sorted((self.repo.root / cli.RUNS_DIRNAME).glob(f"{cli.GATE_LABEL}-*.json"))
+
+    def record(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def status_of(self, report: dict, check: str, skill: str | None) -> list[str]:
+        return [
+            result["status"]
+            for result in report["cases"]
+            if result["check"] == check and result["skill"] == skill
+        ]
+
+    # -- Scenario 1 ------------------------------------------------------
+    def test_a_clean_run_still_leaves_a_record(self) -> None:
+        code, _, _ = self.run_structural()
+        self.assertEqual(code, 0)
+
+        [path] = self.reports()
+        report = self.record(path)
+        # Every check the registry names, against every skill the run covered.
+        # Not a sample of them: the whole reason the ids exist is that a report
+        # can be asked which checks ran.
+        for skill in ("alpha", "beta"):
+            for check in structure.FORMAT_CHECKS:
+                self.assertEqual(
+                    self.status_of(report, check, skill), ["passed"], f"{check} {skill}"
+                )
+        self.assertEqual(report["totals"]["failed"], 0)
+        self.assertEqual(report["totals"]["checks_known"], len(checks.CHECKS))
+
+    def test_every_recorded_check_is_one_the_registry_names(self) -> None:
+        # A checker that invents an id produces a finding nothing can compare
+        # between runs. `summarize` refuses it; this is what says the three
+        # checkers stay inside the registry.
+        self.run_structural()
+        report = self.record(self.reports()[0])
+        for result in report["cases"]:
+            self.assertIn(result["check"], checks.BY_ID)
+            self.assertIn(result["status"], checks.STATUSES)
+
+    # -- Scenario 2 ------------------------------------------------------
+    def test_a_failure_is_recorded_beside_the_checks_that_passed(self) -> None:
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        code, _, _ = self.run_structural()
+        self.assertEqual(code, 1)
+
+        # Written despite the failure. A run that found something is exactly
+        # the run whose record is worth keeping, and the old code exited
+        # before it could write one.
+        [path] = self.reports()
+        report = self.record(path)
+        [bad] = [
+            result
+            for result in report["cases"]
+            if result["check"] == "skill.description_present" and result["skill"] == "beta"
+        ]
+        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(bad["file"], "beta/SKILL.md")
+        self.assertIn("`description` is missing", bad["message"])
+        # And the checks that passed are still named, for beta as well as for
+        # the skill that had nothing wrong with it.
+        self.assertEqual(self.status_of(report, "skill.name_present", "beta"), ["passed"])
+        self.assertEqual(
+            self.status_of(report, "skill.description_present", "alpha"), ["passed"]
+        )
+
+    def test_a_broken_reference_records_the_line_it_was_written_on(self) -> None:
+        # References have always carried file and line; the old string return
+        # formatted them into a sentence and threw the parts away.
+        (self.repo.root / "alpha" / "guide.md").write_text(
+            "# Guide\n\nSee [the missing one](./nowhere.md).\n", encoding="utf-8"
+        )
+        self.assertEqual(self.run_structural()[0], 1)
+        report = self.record(self.reports()[0])
+        [bad] = [
+            result
+            for result in report["cases"]
+            if result["check"] == "reference.internal_target"
+            and result["status"] == "failed"
+        ]
+        self.assertEqual(bad["skill"], "alpha")
+        self.assertEqual(bad["file"], "alpha/guide.md")
+        self.assertEqual(bad["line"], 3)
+
+    # -- Scenario 3 ------------------------------------------------------
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process reading the file",
+    )
+    def test_a_check_that_could_not_be_completed_is_never_recorded_as_passing(self) -> None:
+        path = self.repo.root / "beta" / "SKILL.md"
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+
+        self.assertEqual(self.run_structural()[0], 1)
+        report = self.record(self.reports()[0])
+
+        # The read itself is the finding, and it still fails the run.
+        self.assertEqual(self.status_of(report, "skill.file_readable", "beta"), ["failed"])
+        # Everything the file was going to answer is unanswered -- not passed,
+        # which is what the old early return made it look like.
+        for check in structure.FORMAT_CHECKS:
+            if check == "skill.file_readable":
+                continue
+            self.assertEqual(
+                self.status_of(report, check, "beta"), ["incomplete"], check
+            )
+        # Including the references in it: prose nobody could read is not prose
+        # with no broken links in it.
+        self.assertEqual(
+            self.status_of(report, "reference.internal_target", "beta"), ["incomplete"]
+        )
+        # The neighbour is unaffected.
+        self.assertEqual(self.status_of(report, "skill.name_present", "alpha"), ["passed"])
+
+    def test_a_skill_with_no_dataset_does_not_record_a_coverage_pass(self) -> None:
+        # Nothing to count, so the bar was not measured. Recording it as met
+        # is the same lie in the dataset checker.
+        self.repo.skill("gamma")
+        (self.repo.root / "gamma" / "evals" / "evals.json").unlink(missing_ok=True)
+        self.assertEqual(self.run_structural()[0], 1)
+        report = self.record(self.reports()[0])
+        self.assertEqual(self.status_of(report, "dataset.present", "gamma"), ["failed"])
+        for check in ("dataset.tier0_positive", "dataset.tier0_negative"):
+            self.assertEqual(self.status_of(report, check, "gamma"), ["incomplete"], check)
+
+    # -- Scenario 4 ------------------------------------------------------
+    def test_a_check_nobody_asked_for_is_told_apart_from_one_that_found_nothing(self) -> None:
+        (self.repo.root / "alpha" / "links.md").write_text(
+            "See <https://example.invalid/page>.\n", encoding="utf-8"
+        )
+        self.assertEqual(self.run_structural()[0], 0)
+        report = self.record(self.reports()[0])
+        [external] = [
+            result
+            for result in report["cases"]
+            if result["check"] == "reference.external_url"
+        ]
+        self.assertEqual(external["status"], "incomplete")
+        self.assertIn("not requested", external["message"])
+        self.assertIn("--external", external["message"])
+
+    def test_a_policy_this_repo_never_set_is_not_recorded_as_met(self) -> None:
+        # `skill_files` and `skill_sections` are a repo's own policy, and this
+        # repo has none. One repo-wide record each, rather than a pass under
+        # every skill for a bar nobody set.
+        self.assertEqual(self.run_structural()[0], 0)
+        report = self.record(self.reports()[0])
+        for check in (*structure.FILE_CHECKS, *structure.SECTION_CHECKS):
+            self.assertEqual(self.status_of(report, check, None), ["incomplete"], check)
+            self.assertEqual(
+                [r for r in report["cases"] if r["check"] == check and r["skill"]], []
+            )
+
+    def test_a_policy_this_repo_did_set_is_checked_per_skill(self) -> None:
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner")
+        (self.repo.root / "alpha" / "card.md").write_text(
+            "## Owner\n\nthe alpha team\n", encoding="utf-8"
+        )
+        self.assertEqual(self.run_structural()[0], 1)
+        report = self.record(self.reports()[0])
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_present", "alpha"), ["passed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_present", "beta"), ["failed"]
+        )
+        # beta has no card, so its sections were never looked for.
+        self.assertEqual(
+            self.status_of(report, "skill.required_section_present", "beta"), ["incomplete"]
+        )
+
+    # -- Scenario 5 ------------------------------------------------------
+    def test_the_person_running_it_sees_no_less_than_before(self) -> None:
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        code, stdout, stderr = self.run_structural()
+        # The same words, on the same stream, with the same exit code.
+        self.assertEqual(code, 1)
+        self.assertIn("Structural checks failed:", stderr)
+        self.assertIn("`description` is missing", stderr)
+        # And the record is pointed at, so the reader can find it.
+        self.assertIn("JSON report:", stdout)
+
+    def test_the_gate_still_tells_a_reader_only_what_went_wrong(self) -> None:
+        # `_structural_or_exit` is a turnstile. What it writes down changed;
+        # what it says has not. Passing records must not reach its stderr.
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli._structural_or_exit(command="behavioral")
+        written = stderr.getvalue()
+        self.assertIn("`description` is missing", written)
+        # Asserted on the records themselves, not on the word "passed": no
+        # passing message contains it, so a substring check here would hold
+        # against a gate that dumped every record it had.
+        reported = [line for line in written.splitlines() if line.startswith("  - ")]
+        passing = {
+            checks.passed_message(check.id, skill)
+            for check in checks.CHECKS
+            for skill in ("alpha", "beta", None)
+        }
+        self.assertTrue(reported, "the gate reported nothing")
+        for line in reported:
+            self.assertNotIn(line.removeprefix("  - "), passing, line)
+        self.assertEqual(len(reported), len(structure.errors()) + 0)
+
+    def test_the_gate_records_what_it_checked_before_it_stops_the_run(self) -> None:
+        # A run stopped at the turnstile used to leave prose on stderr and
+        # nothing else -- the same condition this whole record exists to end.
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            with self.assertRaises(SystemExit):
+                cli._structural_or_exit(["beta"], command="behavioral")
+
+        [path] = self.gate_reports()
+        report = self.record(path)
+        self.assertEqual(
+            self.status_of(report, "skill.description_present", "beta"), ["failed"]
+        )
+        # Scoped, and saying so. The gate reads only the skills the run is
+        # about to install, so alpha is absent rather than passing.
+        self.assertTrue(report["meta"]["scoped"])
+        self.assertTrue(report["meta"]["gate"])
+        self.assertEqual(report["meta"]["command"], "behavioral")
+        self.assertEqual(report["meta"]["skills"], ["beta"])
+        self.assertEqual([r for r in report["cases"] if r["skill"] == "alpha"], [])
+
+    def test_a_gate_that_passed_records_that_too(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._structural_or_exit(["alpha"], command="routing"), [])
+        [path] = self.gate_reports()
+        report = self.record(path)
+        self.assertEqual(report["totals"]["failed"], 0)
+        self.assertEqual(
+            self.status_of(report, "skill.description_present", "alpha"), ["passed"]
+        )
+
+    def test_a_scoped_gate_report_is_not_mistaken_for_a_repo_wide_one(self) -> None:
+        # The names have to keep them apart under a plain glob. A consumer
+        # comparing repo-wide runs that picked up a two-skill gate report
+        # would read every skill outside the room as having lost its checks.
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli._structural_or_exit(["alpha"], command="routing")
+        self.assertEqual(self.reports(), [])
+        self.assertEqual(len(self.gate_reports()), 1)
+
+        self.run_structural()
+        self.assertEqual(len(self.reports()), 1)
+        self.assertEqual(len(self.gate_reports()), 1)
+
+    def test_a_scoped_gate_makes_no_claim_about_the_whole_repo(self) -> None:
+        # Ids are pooled across every skill, so "no case id is used twice in
+        # the repo" is an assertion about the catalogue. A gate loads the
+        # skills it is about to install and nothing else, so it cannot make
+        # one -- and nothing can withdraw it either, because nothing tried.
+        duplicated = tier0_dataset("beta")
+        duplicated[EVALUATIONS_KEY][0]["id"] = "alpha-yes-0"
+        (self.repo.root / "beta" / "evals" / "evals.json").write_text(
+            json.dumps(duplicated), encoding="utf-8"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli._structural_or_exit(["alpha"], command="routing")
+        report = self.record(self.gate_reports()[0])
+        self.assertEqual(
+            [r for r in report["cases"] if r["check"] == "dataset.case_ids_unique"], []
+        )
+
+    def test_a_duplicate_inside_the_scope_still_stops_the_run(self) -> None:
+        # The other half: scoping out the repo-wide claim must not scope out
+        # the finding.
+        duplicated = tier0_dataset("beta")
+        duplicated[EVALUATIONS_KEY][0]["id"] = "alpha-yes-0"
+        (self.repo.root / "beta" / "evals" / "evals.json").write_text(
+            json.dumps(duplicated), encoding="utf-8"
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli._structural_or_exit(["alpha", "beta"], command="routing")
+        self.assertIn("duplicate case id `alpha-yes-0`", stderr.getvalue())
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_repo_it_cannot_write_to_still_gets_its_findings(self) -> None:
+        # A read-only repo root is ordinary CI hardening. Before this record
+        # existed these commands wrote nothing and so could not care; losing
+        # every finding to a traceback about a directory would trade the
+        # thing the run is for against the way it is kept.
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        self.repo.root.chmod(0o555)
+        self.addCleanup(self.repo.root.chmod, 0o755)
+
+        code, stdout, stderr = self.run_structural()
+        self.assertEqual(code, 1)
+        self.assertIn("`description` is missing", stderr)
+        self.assertIn("could not write the JSON report", stderr)
+        # And stdout stops pointing at it. A run that says both "JSON
+        # report: <path>" and "could not write the JSON report" sends a
+        # reader to a file that is not there, which is worse than saying
+        # nothing: the record exists to be read.
+        self.assertNotIn("JSON report:", stdout)
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_gate_on_a_repo_it_cannot_write_to_still_stops_the_run(self) -> None:
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        self.repo.root.chmod(0o555)
+        self.addCleanup(self.repo.root.chmod, 0o755)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                cli._structural_or_exit(["beta"], command="behavioral")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_gate_whose_step_summary_will_not_open_still_stops_the_run(self) -> None:
+        # The gate's JSON write was guarded and the step-summary append three
+        # lines below it was not, so a `$GITHUB_STEP_SUMMARY` that would not
+        # open took every finding and the exit code with it -- on the one
+        # command whose entire purpose is to report them.
+        (self.repo.root / "beta" / "SKILL.md").write_text(
+            "---\nname: beta\n---\n\nbody\n", encoding="utf-8"
+        )
+        shut = self.repo.root / "shut"
+        shut.mkdir()
+        shut.chmod(0o500)
+        self.addCleanup(shut.chmod, 0o755)
+
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"GITHUB_STEP_SUMMARY": str(shut / "summary.md")}
+        ):
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+                io.StringIO()
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    cli._structural_or_exit(["beta"], command="behavioral")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+        self.assertIn("could not write the step summary", stderr.getvalue())
+        # And not the other artifact. The gate writes two files in two
+        # places; one message covering both would send a reader after a
+        # JSON report that is sitting on disk.
+        self.assertNotIn("could not write the JSON report", stderr.getvalue())
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_lost_step_summary_is_not_reported_as_a_lost_json_report(self) -> None:
+        # Two artifacts in two places. One message covering both named
+        # whichever was mentioned first, so a step summary that would not
+        # open was reported as a JSON report that would not open -- on a run
+        # with the JSON on disk and stdout saying so two lines above.
+        shut = self.repo.root / "shut"
+        shut.mkdir()
+        shut.chmod(0o500)
+        self.addCleanup(shut.chmod, 0o755)
+        output = self.repo.root / "report.json"
+
+        code, stdout, stderr = self.run_structural(
+            "--output", str(output), "--summary", str(shut / "sum.md")
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(output.is_file())
+        self.assertIn(f"[evals] JSON report: {output}", stdout)
+        self.assertIn("could not write the step summary", stderr)
+        self.assertNotIn("could not write the JSON report", stderr)
+
+    def test_a_repo_with_skills_records_that_it_found_them(self) -> None:
+        # The passing side of `repo.skills_found`, which nothing asserted:
+        # flipping it to `incomplete` left the whole suite green.
+        code, report = self.report_dict()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.status_of(report, "repo.skills_found", None), ["passed"])
+
+    def test_the_two_coverage_shortfalls_keep_their_own_names(self) -> None:
+        # Too few triggering cases and too few non-triggering ones are two
+        # checks. Swapping the ids between them left the suite green, because
+        # the only id-level assertion loops over both expecting the same
+        # status.
+        thin = {EVALUATIONS_KEY: tier0_dataset("alpha")[EVALUATIONS_KEY][:1]}
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps(thin), encoding="utf-8"
+        )
+        code, report = self.report_dict()
+        self.assertEqual(code, 1)
+        [positive] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "dataset.tier0_positive" and r["skill"] == "alpha"
+        ]
+        [negative] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "dataset.tier0_negative" and r["skill"] == "alpha"
+        ]
+        self.assertIn(f"`{TRIGGER_KEY}: true`", positive["message"])
+        self.assertIn(f"`{TRIGGER_KEY}: false`", negative["message"])
+
+    def test_an_unrequested_check_says_which_setting_would_ask_for_it(self) -> None:
+        # A reader who sees "not requested" has to be able to act on it.
+        # Neither sentence was asserted anywhere, so they could be swapped.
+        code, report = self.report_dict()
+        self.assertEqual(code, 0)
+        [files] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "skill.required_file_present" and r["skill"] is None
+        ]
+        [sections] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "skill.required_section_present" and r["skill"] is None
+        ]
+        self.assertIn("skill_files", files["message"])
+        self.assertIn("skill_sections", sections["message"])
+        self.assertNotIn("skill_sections", files["message"])
+
+    def test_the_totals_say_how_much_of_the_registry_this_run_covered(self) -> None:
+        # A repo-wide run over a plain repo records all 29, which is why this
+        # is asserted on a gate: there `repo.skills_found` and
+        # `dataset.case_ids_unique` are rightly absent, so the two numbers
+        # differ and swapping them is visible. On the repo-wide fixture they
+        # are equal and the swap is a no-op -- a fixture that cannot reach
+        # the condition it claims to pin.
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli._structural_or_exit(["alpha"], command="routing")
+        report = self.record(self.gate_reports()[0])
+        recorded = {r["check"] for r in report["cases"]}
+        self.assertLess(len(recorded), len(checks.CHECKS))
+        self.assertEqual(report["totals"]["checks_recorded"], len(recorded))
+        self.assertEqual(report["totals"]["checks_known"], len(checks.CHECKS))
+
+    def test_one_pair_asked_for_twice_is_recorded_once(self) -> None:
+        # `fill` marks each pair as covered as it goes. Without that, an
+        # `expected` list carrying a pair twice would produce two passing
+        # records for one check, and every count derived from them doubles.
+        filled = checks.fill(
+            [], [("skill.name_present", "alpha"), ("skill.name_present", "alpha")]
+        )
+        self.assertEqual(len(filled), 1)
+
+    # -- Scenario 6 ------------------------------------------------------
+    def test_two_runs_can_be_told_apart(self) -> None:
+        path = self.repo.root / "beta" / "SKILL.md"
+        original = path.read_text(encoding="utf-8")
+        path.write_text("---\nname: beta\n---\n\nbody\n", encoding="utf-8")
+
+        before = self.repo.root / "before.json"
+        after = self.repo.root / "after.json"
+        self.assertEqual(self.run_structural("--output", str(before))[0], 1)
+        path.write_text(original, encoding="utf-8")
+        self.assertEqual(self.run_structural("--output", str(after))[0], 0)
+
+        earlier, later = self.record(before), self.record(after)
+        self.assertEqual(
+            self.status_of(earlier, "skill.description_present", "beta"), ["failed"]
+        )
+        self.assertEqual(
+            self.status_of(later, "skill.description_present", "beta"), ["passed"]
+        )
+        # Compared on (check, skill), which is what the ids are for.
+        changed = {
+            (r["check"], r["skill"])
+            for r in later["cases"]
+            if self.status_of(earlier, r["check"], r["skill"]) != [r["status"]]
+        }
+        self.assertEqual(
+            changed,
+            {("skill.description_present", "beta"), ("skill.description_length", "beta")},
+        )
+
+
+class TestNoCheckIsRecordedAsPassingWithoutHavingRun(unittest.TestCase):
+    """The one lie a record can tell, hunted in every place it can be told.
+
+    `incomplete` only earns its place if every code path that skips a check
+    reaches for it. A path that skips quietly leaves `checks.fill` to write
+    the gap down as a pass, and a fabricated pass is worse than the silence
+    this whole artifact replaced: silence was obviously nothing, where a pass
+    is a claim a reader will act on.
+
+    Each test here is a path that used to skip quietly. They are grouped
+    because they are one bug, not six.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def run_structural(self, *argv) -> tuple[int, str, str]:
+        args = cli.build_parser().parse_args(["structural", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.cmd_structural(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def report(self, *argv) -> tuple[int, dict]:
+        output = self.repo.root / "report.json"
+        code, _, _ = self.run_structural("--output", str(output), *argv)
+        return code, json.loads(output.read_text(encoding="utf-8"))
+
+    def status_of(self, report: dict, check: str, skill: str | None) -> list[str]:
+        return [
+            result["status"]
+            for result in report["cases"]
+            if result["check"] == check and result["skill"] == skill
+        ]
+
+    # -- the dataset that never parsed ----------------------------------
+    def test_a_dataset_that_is_not_json_has_no_schema_to_match(self) -> None:
+        # The parser gave up before there was a document, so nothing in the
+        # file matched or failed to match the schema. Reporting the schema as
+        # met beside "invalid JSON" in the same report is the clearest form
+        # of the lie: two records about one file that cannot both be true.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            "{ this is not json", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.json_valid", "alpha"), ["failed"])
+        self.assertEqual(self.status_of(report, "dataset.schema", "alpha"), ["incomplete"])
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["incomplete"]
+        )
+
+    def test_a_case_the_schema_dropped_took_its_workspace_with_it(self) -> None:
+        # `_parse_case` discards an entry it cannot read, and the discarded
+        # entry's `workspace` is never looked at. A repo whose only bad
+        # workspace sat in a malformed entry used to be told its workspaces
+        # were fine -- a real defect, reported clean.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps(
+                {
+                    EVALUATIONS_KEY: [
+                        {"prompt": "no id and no trigger", "workspace": "evals/missing"}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.schema", "alpha"), ["failed"])
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["incomplete"]
+        )
+
+    def test_a_dataset_that_parsed_still_records_both_as_passed(self) -> None:
+        # The other half of the same rule: a file that read cleanly has to
+        # keep saying so, or the fix above has simply moved the lie.
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        for check in ("dataset.json_valid", "dataset.schema", "dataset.workspace_exists"):
+            self.assertEqual(self.status_of(report, check, "alpha"), ["passed"], check)
+
+    # -- the required file that has no sections to look for -------------
+    def test_a_required_file_that_is_not_markdown_has_no_sections_to_check(self) -> None:
+        # Sections are `##` markdown headings. A `.txt` card declares none,
+        # so the check could not be made -- which is not the same as a card
+        # that has every heading the repo asks for.
+        self.repo.reactivate(skill_files="policy.txt", skill_sections="Owner")
+        (self.repo.root / "alpha" / "policy.txt").write_text(
+            "owner: nobody\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_present", "alpha"), ["passed"]
+        )
+        # Including readability: nothing opens a file it will not look for
+        # sections in, so that check was not made either.
+        for check in ("skill.required_file_readable", *structure.SECTION_CHECKS):
+            self.assertEqual(
+                self.status_of(report, check, "alpha"), ["incomplete"], check
+            )
+            self.assertIn(
+                "not markdown",
+                [
+                    r["message"]
+                    for r in report["cases"]
+                    if r["check"] == check and r["skill"] == "alpha"
+                ][0],
+            )
+
+    def test_a_required_markdown_card_is_still_read_for_its_sections(self) -> None:
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner")
+        (self.repo.root / "alpha" / "card.md").write_text(
+            "## Owner\n\nthe alpha team\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        for check in structure.SECTION_CHECKS:
+            self.assertEqual(self.status_of(report, check, "alpha"), ["passed"], check)
+
+    def test_a_required_file_nobody_opens_is_not_recorded_as_readable(self) -> None:
+        # Looking for `##` sections is the only reason this harness opens a
+        # required file. A repo that names files and no sections never opens
+        # one, so the readability check is not made -- and `fill` was writing
+        # it down as a pass for every skill.
+        self.repo.reactivate(skill_files="card.md")
+        (self.repo.root / "alpha" / "card.md").write_text("anything\n", encoding="utf-8")
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_present", "alpha"), ["passed"]
+        )
+        # Not a pass under the skill; one record, repo-wide, saying nobody asked.
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_readable", "alpha"), []
+        )
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_readable", None), ["incomplete"]
+        )
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process reading the file",
+    )
+    def test_a_required_markdown_card_that_will_not_open_is_a_failure(self) -> None:
+        # The one case this harness does open a required file, which is the
+        # only case it can answer the readability check in.
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner")
+        card = self.repo.root / "alpha" / "card.md"
+        card.write_text("## Owner\n\nthe alpha team\n", encoding="utf-8")
+        card.chmod(0)
+        self.addCleanup(card.chmod, 0o600)
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_readable", "alpha"), ["failed"]
+        )
+        for check in structure.SECTION_CHECKS:
+            self.assertEqual(
+                self.status_of(report, check, "alpha"), ["incomplete"], check
+            )
+
+    # -- the anchor whose target would not open -------------------------
+    def test_an_anchor_into_a_file_that_would_not_open_is_not_a_resolved_anchor(self) -> None:
+        # The target exists, so the link is not broken; but which headings it
+        # declares is unknown. `collect`'s unreadable list cannot cover this
+        # -- it sees the files this run read as sources, and a link can point
+        # at a file outside the scanned scope entirely.
+        (self.repo.root / "notes.md").write_bytes(b"# Title\n\xff\xfe not utf8\n")
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [notes](../notes.md#somewhere).\n",
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.status_of(report, "reference.internal_target", "alpha"), ["passed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "reference.internal_anchor", "alpha"), ["incomplete"]
+        )
+
+    def test_an_anchor_into_a_file_that_is_not_there_is_not_a_resolved_anchor(self) -> None:
+        # The broken link is the finding, but the heading question went with
+        # it: there is no file to look in. Recording only the link left
+        # `fill` to write the anchor down as resolved, so a repo whose one
+        # anchor is this one reported that every anchor resolved.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [the guide](missing.md#nope).\n",
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "reference.internal_target", "alpha"), ["failed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "reference.internal_anchor", "alpha"), ["incomplete"]
+        )
+
+    def test_a_broken_link_with_no_anchor_leaves_the_anchor_check_alone(self) -> None:
+        # Only the links that named a heading withdraw the heading check.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [the guide](missing.md).\n",
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "reference.internal_target", "alpha"), ["failed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "reference.internal_anchor", "alpha"), ["passed"]
+        )
+
+    def test_an_anchor_that_resolves_is_still_recorded_as_passing(self) -> None:
+        (self.repo.root / "notes.md").write_text("# Somewhere\n", encoding="utf-8")
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [notes](../notes.md#somewhere).\n",
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.status_of(report, "reference.internal_anchor", "alpha"), ["passed"]
+        )
+
+    # -- the external sweep that made no request ------------------------
+    def test_every_url_excluded_is_not_every_url_answered(self) -> None:
+        # `--external` was asked for and no request was made, because the one
+        # URL in the repo matches an exclusion. A pass here would claim every
+        # URL answered on the strength of having asked none of them.
+        self.repo.reactivate(excluded_urls="xyzzy")
+        (self.repo.root / "alpha" / "links.md").write_text(
+            "See <https://xyzzy.invalid/page>.\n", encoding="utf-8"
+        )
+
+        def refuse(url: str) -> str:
+            raise AssertionError(f"fetched {url}, which --exclude-url excluded")
+
+        with mock.patch.object(references, "_probe", refuse):
+            code, report = self.report("--external")
+        self.assertEqual(code, 0)
+        [external] = [
+            r for r in report["cases"] if r["check"] == "reference.external_url"
+        ]
+        self.assertEqual(external["status"], "incomplete")
+        self.assertIn("excluded", external["message"])
+        self.assertEqual(report["meta"]["external_urls"], 1)
+
+    def test_a_repo_that_already_failed_offline_is_not_swept_for_link_rot(self) -> None:
+        # On `origin/main` the gate raised before the network sweep, so a
+        # repo that had already failed never paid for one. The record keeps
+        # that: the run is going to exit 1 on what is above, and the operator
+        # gets a link-rot report they cannot act on yet, after the wait.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nSee [gone](./nowhere.md) "
+            "and <https://example.invalid/page>.\n",
+            encoding="utf-8",
+        )
+
+        def refuse(url: str) -> str:
+            raise AssertionError(f"fetched {url} after the offline checks failed")
+
+        with mock.patch.object(references, "_probe", refuse):
+            code, report = self.report("--external")
+        self.assertEqual(code, 1)
+        [external] = [
+            r for r in report["cases"] if r["check"] == "reference.external_url"
+        ]
+        self.assertEqual(external["status"], "incomplete")
+        self.assertIn("not fetched", external["message"])
+
+    # -- the checks an earlier failure did not actually prevent ---------
+    def test_frontmatter_that_will_not_parse_was_nonetheless_found(self) -> None:
+        # The inverse of the same bug. The YAML parser was reached, which is
+        # only possible once the `---` block has been found, so
+        # `frontmatter_present` passed. Recording it as unanswered is a check
+        # that ran, reported as one that did not.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: [alpha\ndescription: broken\n---\n\nbody\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "skill.frontmatter_present", "alpha"), ["passed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "skill.frontmatter_valid", "alpha"), ["failed"]
+        )
+        # What the frontmatter was going to answer is still unanswered.
+        self.assertEqual(
+            self.status_of(report, "skill.frontmatter_mapping", "alpha"), ["incomplete"]
+        )
+        self.assertEqual(
+            self.status_of(report, "skill.name_present", "alpha"), ["incomplete"]
+        )
+
+    def test_frontmatter_that_is_not_a_mapping_was_found_and_parsed(self) -> None:
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\n- just\n- a list\n---\n\nbody\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        for check in ("skill.frontmatter_present", "skill.frontmatter_valid"):
+            self.assertEqual(self.status_of(report, check, "alpha"), ["passed"], check)
+        self.assertEqual(
+            self.status_of(report, "skill.frontmatter_mapping", "alpha"), ["failed"]
+        )
+
+    def test_a_missing_frontmatter_block_leaves_the_whole_chain_unanswered(self) -> None:
+        # No `---` at all, so nothing further in the chain was reached.
+        (self.repo.root / "alpha" / "SKILL.md").write_text("just a body\n", encoding="utf-8")
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "skill.frontmatter_present", "alpha"), ["failed"]
+        )
+        for check in ("skill.frontmatter_valid", "skill.frontmatter_mapping"):
+            self.assertEqual(
+                self.status_of(report, check, "alpha"), ["incomplete"], check
+            )
+
+    # -- the two emission sites nothing else exercises ------------------
+    def test_a_skill_with_no_name_leaves_the_four_name_checks_unanswered(self) -> None:
+        # There is nothing there to be the wrong length or the wrong shape.
+        # Only this test stands between that and four fabricated passes.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\ndescription: Does alpha things.\n---\n\nbody\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "skill.name_present", "alpha"), ["failed"]
+        )
+        for check in (
+            "skill.name_length",
+            "skill.name_pattern",
+            "skill.name_not_reserved",
+            "skill.name_matches_folder",
+        ):
+            self.assertEqual(
+                self.status_of(report, check, "alpha"), ["incomplete"], check
+            )
+
+    def test_a_machine_plan_that_would_not_read_leaves_its_prerequisites_unknown(self) -> None:
+        # A prerequisite list is read out of the plan, so a plan that will not
+        # parse leaves nothing to check the prerequisites against.
+        (self.repo.root / "alpha" / "evals" / "machine.yml").write_text(
+            "runs-on: [unclosed\n", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "dataset.machine_plan", "alpha"), ["failed"]
+        )
+        self.assertEqual(
+            self.status_of(report, "dataset.machine_prerequisites", "alpha"),
+            ["incomplete"],
+        )
+
+
+class TestTheSummaryRefusesWhatItCannotCompare(unittest.TestCase):
+    """`checks.summarize` and `render_markdown`, graded directly.
+
+    This repo already carries a test class for behavioral's `render_markdown`,
+    written because an unexercised renderer broke in production after paid
+    grading. Structural's is reached on every run, including the gate's, and
+    the two guards in `summarize` are the only thing standing between a typo
+    in a check id and a report that cannot be compared against the run before
+    it -- which is the entire reason the ids exist.
+    """
+
+    def test_an_id_the_registry_does_not_name_fails_the_run(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            checks.summarize(
+                [checks.CheckResult("skill.invented", "alpha", checks.PASSED, "hm")], {}
+            )
+        self.assertIn("skill.invented", str(caught.exception))
+
+    def test_a_status_outside_the_three_fails_the_run(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            checks.summarize(
+                [checks.CheckResult("skill.name_present", "alpha", "skipped", "hm")], {}
+            )
+        self.assertIn("skipped", str(caught.exception))
+
+    def test_records_are_ordered_so_two_runs_diff_cleanly(self) -> None:
+        # Registry order, then skill, then file, then line. Without it the
+        # order is whichever checker happened to run first, and two reports
+        # of the same repo diff on every line.
+        jumbled = [
+            checks.CheckResult("reference.external_url", None, checks.PASSED, ""),
+            checks.CheckResult("skill.name_present", "zeta", checks.PASSED, ""),
+            checks.CheckResult("skill.name_present", "alpha", checks.PASSED, ""),
+            checks.CheckResult("skill.file_readable", "zeta", checks.PASSED, ""),
+        ]
+        summary = checks.summarize(jumbled, {})
+        self.assertEqual(
+            [(r["check"], r["skill"]) for r in summary["cases"]],
+            [
+                ("skill.file_readable", "zeta"),
+                ("skill.name_present", "alpha"),
+                ("skill.name_present", "zeta"),
+                ("reference.external_url", None),
+            ],
+        )
+
+    def test_the_markdown_names_the_checks_that_could_not_be_made(self) -> None:
+        # A reader scanning the step summary has to see an unanswered check
+        # as plainly as a failed one; counting it in a total and listing only
+        # the failures is how it gets mistaken for a pass.
+        summary = checks.summarize(
+            [
+                checks.CheckResult(
+                    "skill.name_present", "alpha", checks.FAILED, "alpha: no name.",
+                    file="alpha/SKILL.md", line=2,
+                ),
+                checks.CheckResult(
+                    "skill.name_length", "alpha", checks.INCOMPLETE,
+                    "alpha: not checked -- there is no `name` to check.",
+                ),
+                checks.CheckResult("skill.file_readable", "alpha", checks.PASSED, "ok."),
+            ],
+            {"root": "/tmp/repo", "skill_globs": ["skills/*"]},
+        )
+        rendered = checks.render_markdown(summary)
+        self.assertIn("## Skill structural", rendered)
+        self.assertIn("**FAILED -- 1/3 checks passed**", rendered)
+        self.assertIn("### Failed", rendered)
+        self.assertIn("`alpha/SKILL.md:2`", rendered)
+        self.assertIn("### Not completed", rendered)
+        self.assertIn("skill.name_length", rendered.split("### Not completed")[1])
+        self.assertIn("### Every check", rendered)
+
+    def test_a_pipe_in_any_column_does_not_break_the_table(self) -> None:
+        # Not only the message. A path or a skill folder may legally hold a
+        # `|`, and one unescaped pipe adds a column to that row alone --
+        # GFM truncates the row to the header's width and the message is
+        # what falls off the end, which is the column a reader needed.
+        summary = checks.summarize(
+            [
+                checks.CheckResult(
+                    "skill.name_present",
+                    "we|ird",
+                    checks.FAILED,
+                    "no name.",
+                    file="we|ird/SKILL.md",
+                    line=3,
+                )
+            ],
+            {},
+        )
+        self.assertRows(summary, "skill.name_present")
+
+    def test_a_pipe_survives_the_not_completed_table_too(self) -> None:
+        # `render_markdown` builds three tables and the first fixture for
+        # this only ever produced one of them: with a single FAILED record
+        # the "Not completed" table is never emitted, so its own columns
+        # went unescaped and unnoticed. An `_unanswerable` record carries
+        # the skill name into exactly that column.
+        summary = checks.summarize(
+            [
+                checks.CheckResult(
+                    "skill.name_length",
+                    "we|ird",
+                    checks.INCOMPLETE,
+                    "we|ird/SKILL.md: not checked -- there is no `name` to check.",
+                    file="we|ird/SKILL.md",
+                )
+            ],
+            {},
+        )
+        self.assertIn("### Not completed", checks.render_markdown(summary))
+        self.assertRows(summary, "skill.name_length")
+
+    def assertRows(self, summary: dict, check_id: str) -> None:
+        """Every row mentioning `check_id` has its header's column count."""
+        rendered = checks.render_markdown(summary)
+        lines = rendered.splitlines()
+        headers = [i for i, l in enumerate(lines) if l.startswith("| Check |")]
+        self.assertTrue(headers, rendered)
+
+        def columns(line: str) -> int:
+            return line.replace("\\|", "").count("|")
+
+        # Every table that mentions the check keeps its header's width --
+        # that is the invariant a stray pipe breaks. Only the detail
+        # tables carry the skill and the path, so the escaping itself is
+        # asserted over the rows that have something to escape, and at
+        # least one such row must exist or the fixture reached nothing.
+        checked = escaped = 0
+        for start in headers:
+            width = columns(lines[start])
+            for line in lines[start + 2 :]:
+                if not line.startswith("|"):
+                    break
+                if check_id in line:
+                    self.assertEqual(columns(line), width, line)
+                    checked += 1
+                    if "ird" in line:
+                        self.assertIn("we\\|ird", line)
+                        self.assertNotIn("| we|ird", line)
+                        escaped += 1
+        self.assertTrue(checked, f"no row for {check_id} in:\n{rendered}")
+        self.assertTrue(escaped, f"no detail row for {check_id} in:\n{rendered}")
+
+    def test_a_pipe_in_a_message_does_not_break_the_table(self) -> None:
+        summary = checks.summarize(
+            [
+                checks.CheckResult(
+                    "skill.name_pattern", "alpha", checks.FAILED, "`a|b` is not\nallowed."
+                )
+            ],
+            {},
+        )
+        row = [
+            line
+            for line in checks.render_markdown(summary).splitlines()
+            if "skill.name_pattern" in line and "`a" in line
+        ][0]
+        self.assertIn("a\\|b", row)
+        self.assertNotIn("\n", row)
+
+
+class TestACheckOverAWholeCorpusIsWithdrawnWhenPartOfItIsMissing(unittest.TestCase):
+    """The three dataset checks that are questions about everything at once.
+
+    `dataset.schema`, `dataset.workspace_exists` and `dataset.case_ids_unique`
+    cannot be answered from part of a corpus, and the parser is the only thing
+    that knows whether part is what it got. Inferring it from the complaints
+    beside the records was wrong in both directions at once: a complaint that
+    drops no evaluation withdrew a check that had run, and a file that dropped
+    every evaluation without naming one left a check recorded as passed.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.skill("beta", dataset=tier0_dataset("beta"))
+        self.repo.activate()
+
+    def report(self, *argv) -> tuple[int, dict]:
+        output = self.repo.root / "report.json"
+        args = cli.build_parser().parse_args(["structural", "--output", str(output), *argv])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            code = cli.cmd_structural(args)
+        return code, json.loads(output.read_text(encoding="utf-8"))
+
+    def status_of(self, report: dict, check: str, skill: str | None) -> list[str]:
+        return [
+            r["status"] for r in report["cases"] if r["check"] == check and r["skill"] == skill
+        ]
+
+    def test_an_unread_dataset_withdraws_the_repo_wide_id_check(self) -> None:
+        # Ids are pooled across every skill, so a corpus missing one file
+        # cannot say an id in it is used once. The check is repo-wide, which
+        # is what makes a neighbour's unparseable file able to withdraw it.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            "{ this is not json", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "dataset.case_ids_unique", None), ["incomplete"]
+        )
+
+    def test_a_whole_corpus_that_was_read_still_answers_the_id_check(self) -> None:
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.status_of(report, "dataset.case_ids_unique", None), ["passed"])
+
+    def test_a_complaint_that_drops_no_evaluation_withdraws_nothing(self) -> None:
+        # A stray top-level key is a finding about the file and costs no
+        # evaluation: every case is still read, every workspace still looked
+        # at. Recording the workspace check as "not checked -- an evaluation
+        # ... was dropped" is a check that ran, reported as one that did not,
+        # under a sentence that is false twice over.
+        folder = self.repo.root / "alpha"
+        (folder / "evals" / "ws-ok").mkdir(parents=True, exist_ok=True)
+        dataset = tier0_dataset("alpha")
+        dataset["evaluations"][0]["workspace"] = "evals/ws-ok"
+        dataset["note_typo_at_top_level"] = "oops"
+        (folder / "evals" / "evals.json").write_text(json.dumps(dataset), encoding="utf-8")
+
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.schema", "alpha"), ["failed"])
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["passed"]
+        )
+        self.assertEqual(self.status_of(report, "dataset.case_ids_unique", None), ["passed"])
+
+    def test_a_complaint_that_does_drop_one_withdraws_the_workspace_check(self) -> None:
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps({EVALUATIONS_KEY: [{"prompt": "no id", "workspace": "evals/gone"}]}),
+            encoding="utf-8",
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["incomplete"]
+        )
+
+    def test_a_dataset_offering_no_evaluations_is_read_in_full(self) -> None:
+        # Nought offered and nought parsed is the whole of the file. An
+        # absent `evaluations` key says exactly what an empty array says, so
+        # neither withdraws a check -- and withdrawing the repo-wide id
+        # check would report a catalogue as unread because one file is
+        # empty, taking a neighbour's perfectly good dataset with it.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps({"comment": "TODO: write the evaluations"}), encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.schema", "alpha"), ["failed"])
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["passed"]
+        )
+        self.assertEqual(self.status_of(report, "dataset.case_ids_unique", None), ["passed"])
+
+    def test_an_evaluations_key_holding_something_unreadable_does_withdraw(self) -> None:
+        # The other side of the same line. Something is under the key and it
+        # is not a list, so whatever it holds went unread -- unlike the case
+        # above, this file is not known to offer nothing.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps({EVALUATIONS_KEY: {"a": {"id": "x"}}}), encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "dataset.workspace_exists", "alpha"), ["incomplete"]
+        )
+        self.assertEqual(
+            self.status_of(report, "dataset.case_ids_unique", None), ["incomplete"]
+        )
+        # And the sentence says which of the four it was, not the one about
+        # an evaluation being dropped.
+        [record] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "dataset.workspace_exists" and r["skill"] == "alpha"
+        ]
+        self.assertIn("is not an array", record["message"])
+        self.assertNotIn("was dropped", record["message"])
+
+    def test_a_file_that_is_not_json_still_says_the_schema_is_unknown(self) -> None:
+        # Only this one of the four leaves the schema unanswered: there was
+        # no document. The other three are the schema's answer.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            "{ nope", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.schema", "alpha"), ["incomplete"])
+
+    def test_an_unread_extended_dataset_is_named_rather_than_the_required_one(self) -> None:
+        # The record has to point at the file that would not read. Blaming
+        # `evals.json` for `extended_evals.json` sends a reader to a file
+        # that is valid JSON, under a sentence saying it is not.
+        (self.repo.root / "alpha" / "evals" / "extended_evals.json").write_text(
+            "{ nope", encoding="utf-8"
+        )
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        [record] = [
+            r
+            for r in report["cases"]
+            if r["check"] == "dataset.workspace_exists" and r["skill"] == "alpha"
+        ]
+        self.assertEqual(record["status"], "incomplete")
+        self.assertEqual(record["file"], "alpha/evals/extended_evals.json")
+
+    def test_a_repo_that_requires_no_dataset_does_not_claim_one_is_shipped(self) -> None:
+        # With the bar off a skill need not ship `evals/evals.json`, so a
+        # skill without one is not a finding -- and `fill` was recording
+        # "the skill ships the eval dataset this repo asks for" about a file
+        # that is not there, in a repo that asks for no such file.
+        self.repo.reactivate(min_positive=0, min_negative=0)
+        self.repo.skill("gamma")
+        (self.repo.root / "gamma" / "evals" / "evals.json").unlink(missing_ok=True)
+        code, report = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.status_of(report, "dataset.present", "gamma"), [])
+        self.assertEqual(self.status_of(report, "dataset.present", None), ["incomplete"])
+        # The skills that do ship one still say so.
+        self.assertEqual(self.status_of(report, "dataset.present", "alpha"), ["passed"])
+
+    def test_a_repo_that_does_require_one_records_it_per_skill(self) -> None:
+        # The other half: with the bar on, every skill is asked, and a skill
+        # that ships a dataset records a pass that nothing else covers.
+        self.repo.skill("gamma")
+        (self.repo.root / "gamma" / "evals" / "evals.json").unlink(missing_ok=True)
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "dataset.present", "gamma"), ["failed"])
+        self.assertEqual(self.status_of(report, "dataset.present", "alpha"), ["passed"])
+        self.assertEqual(self.status_of(report, "dataset.present", None), [])
+
+
+class TestAFileNobodyReadWithdrawsOnlyWhatItAnswered(unittest.TestCase):
+    """Which checks a file that would not open actually costs.
+
+    Two mistakes are available here and the branch made both. A check the
+    unread file was going to answer must not be recorded as passed, and a
+    check answered from somewhere else must not be recorded as unanswered.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def report(self, *argv) -> tuple[int, dict]:
+        output = self.repo.root / "report.json"
+        args = cli.build_parser().parse_args(["structural", "--output", str(output), *argv])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            code = cli.cmd_structural(args)
+        return code, json.loads(output.read_text(encoding="utf-8"))
+
+    def status_of(self, report: dict, check: str, skill: str | None) -> list[str]:
+        return [
+            r["status"] for r in report["cases"] if r["check"] == check and r["skill"] == skill
+        ]
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process reading the file",
+    )
+    def test_an_unreadable_skill_md_leaves_the_required_files_unchecked(self) -> None:
+        # This harness gives up on a skill whose `SKILL.md` will not open,
+        # and the files the repo requires beside it go unlooked-for with
+        # everything else. They could be checked -- they are read from the
+        # folder, not from `SKILL.md` -- and that they are not is a separate
+        # bug, filed separately. What this record must not do is say they
+        # passed.
+        #
+        # The card is **missing**, deliberately. With a good card in place
+        # `_required_results` emits nothing either way, so `fill` writes a
+        # pass whether the branch looks or not, and the assertion would hold
+        # against both behaviours. A missing card is the only fixture that
+        # tells them apart: looked-for gives `failed`, not-looked-for gives
+        # `incomplete`.
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner")
+        self.assertFalse((self.repo.root / "alpha" / "card.md").exists())
+        path = self.repo.root / "alpha" / "SKILL.md"
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.status_of(report, "skill.file_readable", "alpha"), ["failed"])
+        for check in (*structure.FILE_CHECKS, *structure.SECTION_CHECKS):
+            self.assertEqual(
+                self.status_of(report, check, "alpha"), ["incomplete"], check
+            )
+
+    def test_a_readable_skill_md_still_has_its_required_files_checked(self) -> None:
+        # The other side of the same fixture, so the one above is pinned as
+        # a consequence of `SKILL.md` and not as the harness never looking.
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner")
+        code, report = self.report()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.status_of(report, "skill.required_file_present", "alpha"), ["failed"]
+        )
+
+    def test_unread_prose_withdraws_the_external_claim_as_well(self) -> None:
+        # The URLs written in a file nobody opened were never extracted and
+        # never fetched, so the sweep answers for the files that were read
+        # and for no others. "Every external URL answered" is a claim about
+        # all of them.
+        (self.repo.root / "alpha" / "reference.md").write_bytes(
+            b"See <https://xyzzy.invalid/page>.\n\xff\xfe\n"
+        )
+
+        def refuse(url: str, **kwargs) -> str:
+            raise AssertionError(f"fetched {url} from a file that would not open")
+
+        with mock.patch.object(references, "_probe", refuse):
+            code, report = self.report("--external")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.status_of(report, "reference.internal_target", "alpha"), ["incomplete"]
+        )
+        [external] = [r for r in report["cases"] if r["check"] == "reference.external_url"]
+        self.assertEqual(external["status"], "incomplete")
+        self.assertIn("would not open", external["message"])
+
+    def test_a_run_over_prose_alone_does_not_record_finding_skills(self) -> None:
+        # `--docs` is a repo gating on its own prose, so finding no skill is
+        # not the failure it otherwise is. Nor did the check pass: recording
+        # it as such reports an empty skills tree as a clean one. This path
+        # is what `selftest.yml` runs against this repo on every push.
+        bare = Repo(self)
+        (bare.root / "README.md").write_text("# Readme\n", encoding="utf-8")
+        bare.activate(docs="*.md")
+        output = bare.root / "docs-only.json"
+        args = cli.build_parser().parse_args(["structural", "--output", str(output)])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 0)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        [found] = [r for r in report["cases"] if r["check"] == "repo.skills_found"]
+        self.assertEqual(found["status"], "incomplete")
+        self.assertIn("--docs", found["message"])
+
+    def test_a_repo_with_no_skills_and_no_docs_is_a_failure(self) -> None:
+        bare = Repo(self)
+        bare.activate(skills_dir="skills/*")
+        output = bare.root / "bare.json"
+        args = cli.build_parser().parse_args(["structural", "--output", str(output)])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 1)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        [found] = [r for r in report["cases"] if r["check"] == "repo.skills_found"]
+        self.assertEqual(found["status"], "failed")
+
+
+class TestEachFindingKeepsItsOwnCheckId(unittest.TestCase):
+    """One fault, one named check -- asserted by id, not by sentence.
+
+    Most of this suite pins a finding by a substring of its message, which
+    is what the old `list[str]` could be pinned by. That cannot see an id.
+    Swapping `skill.name_length` with `skill.name_pattern`, or the two
+    `tier0` ids with each other, leaves every such assertion true and every
+    message correct, while a report comparing two runs on `(check, skill)`
+    -- the whole reason the ids exist -- attributes the finding to the
+    wrong check.
+
+    So: one fixture per check, each triggering exactly that check, asserted
+    by id. The `failed` ids a run produces must be exactly the expected set,
+    which is also what stops a fault leaking a second finding nobody meant.
+    """
+
+    LONG = "a" * (structure.MAX_NAME_LENGTH + 1)
+    HUGE = "d" * (structure.MAX_DESCRIPTION_LENGTH + 1)
+
+    # (check, folder, frontmatter). The folder matches the declared name
+    # wherever it legally can, so `skill.name_matches_folder` stays out of
+    # the result and each fixture isolates exactly one check.
+    CASES = (
+        ("skill.name_length", LONG, f"name: {LONG}\ndescription: Does things.\n"),
+        ("skill.name_pattern", "Not_A_Slug", "name: Not_A_Slug\ndescription: Does things.\n"),
+        (
+            "skill.name_not_reserved",
+            "claude-helper",
+            "name: claude-helper\ndescription: Does things.\n",
+        ),
+        ("skill.description_length", "alpha", f"name: alpha\ndescription: {HUGE}\n"),
+        ("skill.name_present", "alpha", "description: Does things.\n"),
+        ("skill.description_present", "alpha", "name: alpha\n"),
+    )
+
+    def ids_failed(self, folder: str, frontmatter: str, body: str = "body\n") -> set[str]:
+        repo = Repo(self)
+        repo.skill(folder, dataset=tier0_dataset(folder))
+        repo.activate(min_positive=0, min_negative=0)
+        (repo.root / folder / "SKILL.md").write_text(
+            f"---\n{frontmatter}---\n\n{body}", encoding="utf-8"
+        )
+        return {
+            record.check
+            for record in structure.results()
+            if record.status == checks.FAILED
+        }
+
+    def test_every_frontmatter_fault_is_filed_under_its_own_check(self) -> None:
+        for check_id, folder, frontmatter in self.CASES:
+            with self.subTest(check=check_id):
+                self.assertEqual(self.ids_failed(folder, frontmatter), {check_id})
+
+    def test_a_name_that_disagrees_with_its_folder_is_its_own_finding(self) -> None:
+        self.assertEqual(
+            self.ids_failed("alpha", "name: beta\ndescription: Does things.\n"),
+            {"skill.name_matches_folder"},
+        )
+
+    def test_an_overlong_body_is_its_own_finding(self) -> None:
+        body = "\n".join(f"line {n}" for n in range(structure.MAX_BODY_LINES + 1)) + "\n"
+        self.assertEqual(
+            self.ids_failed("alpha", "name: alpha\ndescription: Does things.\n", body),
+            {"skill.body_length"},
+        )
+
+    def test_the_two_coverage_bars_are_two_checks(self) -> None:
+        # Swapping these two ids leaves both messages right and both
+        # findings reported; only the id says which bar was missed.
+        repo = Repo(self)
+        dataset = tier0_dataset("alpha")
+        dataset[EVALUATIONS_KEY] = [
+            case for case in dataset[EVALUATIONS_KEY] if case[TRIGGER_KEY]
+        ]
+        repo.skill("alpha", dataset=dataset)
+        repo.activate()
+        failed = {
+            record.check: record.message
+            for record in datasets.structural_results()
+            if record.status == checks.FAILED
+        }
+        self.assertIn("dataset.tier0_negative", failed)
+        self.assertNotIn("dataset.tier0_positive", failed)
+        self.assertIn(f"`{TRIGGER_KEY}: false`", failed["dataset.tier0_negative"])
+
+
+class TestTheDatasetPathsNoTestReached(unittest.TestCase):
+    """Branches the record depends on that nothing exercised.
+
+    Each of these was a surviving mutation: the code is right, and a
+    reviewer deleting it by accident would have been told the suite passes.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.skill("beta", dataset=tier0_dataset("beta"))
+        self.repo.activate()
+
+    def status_of(self, records, check: str, skill: str | None) -> list[str]:
+        return [r.status for r in records if r.check == check and r.skill == skill]
+
+    def test_a_dataset_whose_top_level_is_not_an_object_withdraws_its_corpus(self) -> None:
+        # A JSON array at the top level may well hold the evaluations; in
+        # that shape there is no way to tell, so nothing in it was read.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps([{"id": "a1"}]), encoding="utf-8"
+        )
+        found = datasets.structural_results()
+        self.assertEqual(self.status_of(found, "dataset.schema", "alpha"), ["failed"])
+        self.assertEqual(
+            self.status_of(found, "dataset.workspace_exists", "alpha"), ["incomplete"]
+        )
+        self.assertEqual(
+            self.status_of(found, "dataset.case_ids_unique", None), ["incomplete"]
+        )
+
+    def test_a_shared_negatives_pool_that_is_not_json_withdraws_the_id_check(self) -> None:
+        # The pool belongs to no skill, so its failure is filed under none --
+        # but its ids are in the same namespace as everybody's.
+        # Patched, not written. `SHARED_NEGATIVES` is a path inside the
+        # installed package, not inside the repo under test, so a test that
+        # writes to it edits skillscope's own shipped data.
+        pool = self.repo.root / "negatives.json"
+        pool.write_text("{ not json", encoding="utf-8")
+        with mock.patch.object(datasets, "SHARED_NEGATIVES", pool):
+            found = datasets.structural_results()
+        self.assertEqual(self.status_of(found, "dataset.json_valid", None), ["failed"])
+        self.assertEqual(
+            self.status_of(found, "dataset.case_ids_unique", None), ["incomplete"]
+        )
+        # And the skills whose datasets did read are untouched.
+        self.assertEqual(self.status_of(found, "dataset.schema", "alpha"), ["passed"])
+
+    def test_a_scoped_run_over_a_broken_dataset_makes_no_repo_wide_claim(self) -> None:
+        # Neither a pass nor an incomplete: a scoped run has nothing to say
+        # about ids across a repo it did not read.
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            "{ nope", encoding="utf-8"
+        )
+        found = datasets.structural_results(["alpha"])
+        self.assertEqual(
+            [r for r in found if r.check == "dataset.case_ids_unique"], []
+        )
+
+    def test_a_skill_with_two_unread_files_names_the_first_one_read(self) -> None:
+        # Both the required dataset and the extended one are unreadable, and
+        # only one record is written. Which one is not a free choice: two
+        # runs over the same repo have to produce the same record, or the
+        # diff between them is noise. `load_dataset` reads `evals.json`
+        # first, so that is the one named.
+        folder = self.repo.root / "alpha" / "evals"
+        (folder / "evals.json").write_text("{ nope", encoding="utf-8")
+        (folder / "extended_evals.json").write_text("{ also nope", encoding="utf-8")
+        found = datasets.structural_results()
+        [record] = [
+            r
+            for r in found
+            if r.check == "dataset.workspace_exists" and r.skill == "alpha"
+        ]
+        self.assertEqual(record.status, "incomplete")
+        self.assertEqual(record.file, "alpha/evals/evals.json")
+        self.assertIn("not valid JSON", record.message)
+        # And again, to say that it is the read order rather than the
+        # filesystem's that decides.
+        again = datasets.structural_results()
+        [repeated] = [
+            r
+            for r in again
+            if r.check == "dataset.workspace_exists" and r.skill == "alpha"
+        ]
+        self.assertEqual(repeated.file, record.file)
+
+
+class TestAPolicyWithNoSectionsStillRecordsHonestly(unittest.TestCase):
+    """`--skill-files` without `--skill-sections`, which no test combined.
+
+    Nothing opens a required file unless it is looking for `##` headings in
+    it, so with sections off the readability check is not made. Making
+    `read_checks` and `section_checks` unconditional -- the obvious
+    simplification -- went unnoticed by every test.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate(skill_files="card.md")
+
+    def records(self):
+        return structure.results()
+
+    def test_a_missing_card_with_sections_off_withdraws_nothing_extra(self) -> None:
+        found = self.records()
+        present = [
+            r for r in found if r.check == "skill.required_file_present" and r.skill
+        ]
+        self.assertEqual([r.status for r in present], ["failed"])
+        # The section checks are not asked of a skill at all here; they are
+        # recorded once, repo-wide, by `_unrequested`.
+        for check in structure.SECTION_CHECKS:
+            self.assertEqual(
+                [r.status for r in found if r.check == check and r.skill], [], check
+            )
+            self.assertEqual(
+                [r.status for r in found if r.check == check and r.skill is None],
+                ["incomplete"],
+                check,
+            )
+        # And readability likewise: nothing would have opened the card.
+        self.assertEqual(
+            [r.status for r in found if r.check == "skill.required_file_readable" and r.skill],
+            [],
+        )
+        self.assertEqual(
+            [
+                r.status
+                for r in found
+                if r.check == "skill.required_file_readable" and r.skill is None
+            ],
+            ["incomplete"],
+        )
+
+
+class TestARecordPointsWhereItSaysItDoes(unittest.TestCase):
+    """`check`, `file` and `line`, asserted as fields rather than as prose.
+
+    A message says nothing about which check produced it, and a report
+    compared on `(check, skill)` -- the whole reason the ids exist -- is only
+    as good as the id. Five assertions in this suite pinned `file` or `line`
+    at all, and whole families of ids were interchangeable without a test
+    noticing: swapping `skill.required_section_present` with
+    `skill.required_section_not_empty`, each message staying with the
+    situation it describes, left all 1069 tests green.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def record(self, records, check: str):
+        found = [r for r in records if r.check == check]
+        self.assertEqual(len(found), 1, f"{check}: {[(r.check, r.message) for r in records]}")
+        return found[0]
+
+    def test_a_missing_section_and_an_empty_one_are_two_named_checks(self) -> None:
+        self.repo.reactivate(skill_files="card.md", skill_sections="Owner,License")
+        (self.repo.root / "alpha" / "card.md").write_text(
+            "## Owner\n\n## Nothing\n\nx\n", encoding="utf-8"
+        )
+        failed = [r for r in structure.results() if r.status == checks.FAILED]
+        empty = self.record(failed, "skill.required_section_not_empty")
+        missing = self.record(failed, "skill.required_section_present")
+        self.assertIn("`## Owner` section is empty", empty.message)
+        self.assertIn("no `## License` section", missing.message)
+        for record in (empty, missing):
+            self.assertEqual(record.file, "alpha/card.md")
+
+    def test_every_required_file_is_checked_not_only_the_first(self) -> None:
+        # No test configured more than one `--skill-files` entry, so the
+        # loop in `_required_results` only ever ran once -- and `continue`
+        # could become `break` with the second file's findings silently
+        # dropped from both stderr and the record.
+        self.repo.reactivate(skill_files="missing.md,card.md", skill_sections="Owner")
+        (self.repo.root / "alpha" / "card.md").write_text("# no sections\n", encoding="utf-8")
+        failed = [r for r in structure.results() if r.status == checks.FAILED]
+        wheres = sorted(r.file for r in failed if r.check.startswith("skill.required"))
+        self.assertEqual(wheres, ["alpha/card.md", "alpha/missing.md"])
+
+    def test_a_skill_md_finding_points_at_the_skill_md(self) -> None:
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        found = self.record(
+            [r for r in structure.results() if r.status == checks.FAILED],
+            "skill.description_present",
+        )
+        self.assertEqual(found.file, "alpha/SKILL.md")
+
+    def test_a_dataset_finding_points_at_the_dataset(self) -> None:
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            "{ nope", encoding="utf-8"
+        )
+        found = self.record(
+            [r for r in datasets.structural_results() if r.status == checks.FAILED],
+            "dataset.json_valid",
+        )
+        self.assertEqual(found.file, "alpha/evals/evals.json")
+        # The decoder knows the line it gave up on, and a reader with one
+        # does not have to find it again.
+        self.assertEqual(found.line, 1)
+
+    def test_a_machine_finding_points_at_the_machine_plan(self) -> None:
+        (self.repo.root / "alpha" / "evals" / "machine.yml").write_text(
+            "runs-on: [unclosed\n", encoding="utf-8"
+        )
+        found = self.record(
+            [r for r in datasets.structural_results() if r.status == checks.FAILED],
+            "dataset.machine_plan",
+        )
+        self.assertEqual(found.file, "alpha/evals/machine.yml")
+
+    def test_a_reference_finding_points_at_the_line_it_was_written_on(self) -> None:
+        (self.repo.root / "alpha" / "guide.md").write_text(
+            "# Guide\n\nfiller\n\nSee [gone](./nowhere.md).\n", encoding="utf-8"
+        )
+        found = self.record(
+            [
+                r
+                for r in references.internal_results(references.collect())
+                if r.status == checks.FAILED
+            ],
+            "reference.internal_target",
+        )
+        self.assertEqual((found.file, found.line), ("alpha/guide.md", 5))
+
+    def test_an_unreachable_url_points_at_where_it_was_written(self) -> None:
+        (self.repo.root / "alpha" / "links.md").write_text(
+            "# Links\n\nSee <https://gone.invalid/page>.\n", encoding="utf-8"
+        )
+        found = references.external_results(
+            references.collect(), probe=lambda url: "no answer"
+        )
+        [record] = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual((record.file, record.line), ("alpha/links.md", 3))
+
+    def test_records_sort_by_file_and_line_within_one_check(self) -> None:
+        # `ordered` exists so two runs of one repo diff cleanly. Dropping
+        # `file` and `line` from its key survived every test, because the
+        # only test of it fed four records that all had neither.
+        jumbled = [
+            checks.CheckResult("reference.internal_target", "a", checks.FAILED, "", "z.md", 1),
+            checks.CheckResult("reference.internal_target", "a", checks.FAILED, "", "a.md", 9),
+            checks.CheckResult("reference.internal_target", "a", checks.FAILED, "", "a.md", 2),
+        ]
+        summary = checks.summarize(jumbled, {})
+        self.assertEqual(
+            [(r["file"], r["line"]) for r in summary["cases"]],
+            [("a.md", 2), ("a.md", 9), ("z.md", 1)],
+        )
+
+
+class TestTheHeadlineCountsWhatItSaysItCounts(unittest.TestCase):
+    """The aggregates, which nothing asserted.
+
+    `incomplete` is what this whole artifact exists to express, and the
+    number of them in `totals` and in the markdown headline was pinned by no
+    test at all: zeroing the counter left a report reading "0 not completed"
+    beside a list of records that were.
+    """
+
+    def test_the_totals_count_each_status(self) -> None:
+        summary = checks.summarize(
+            [
+                checks.CheckResult("skill.file_readable", "a", checks.PASSED, "ok."),
+                checks.CheckResult("skill.name_present", "a", checks.FAILED, "no."),
+                checks.CheckResult("skill.name_length", "a", checks.INCOMPLETE, "dunno."),
+                checks.CheckResult("skill.name_pattern", "a", checks.INCOMPLETE, "dunno."),
+            ],
+            {},
+        )
+        self.assertEqual(
+            {k: summary["totals"][k] for k in ("records", "passed", "failed", "incomplete")},
+            {"records": 4, "passed": 1, "failed": 1, "incomplete": 2},
+        )
+
+    def test_the_headline_reports_the_incomplete_count(self) -> None:
+        summary = checks.summarize(
+            [
+                checks.CheckResult("skill.file_readable", "a", checks.PASSED, "ok."),
+                checks.CheckResult("skill.name_length", "a", checks.INCOMPLETE, "dunno."),
+            ],
+            {},
+        )
+        self.assertIn("1 not completed", checks.render_markdown(summary))
+
+    def test_per_skill_counts_each_skill_separately(self) -> None:
+        # The whole `_counts` dict per skill, over a set where the skills
+        # differ in more than one column. With one pass and one failure in
+        # the whole run, counting every record under every skill produces
+        # the same two numbers as partitioning does, so a fixture that
+        # small cannot tell the two apart.
+        summary = checks.summarize(
+            [
+                checks.CheckResult("skill.file_readable", "a", checks.PASSED, "ok."),
+                checks.CheckResult("skill.name_present", "a", checks.PASSED, "ok."),
+                checks.CheckResult("skill.file_readable", "b", checks.FAILED, "no."),
+                checks.CheckResult("skill.name_present", "b", checks.INCOMPLETE, "dunno."),
+                checks.CheckResult("repo.skills_found", None, checks.PASSED, "ok."),
+            ],
+            {},
+        )
+        self.assertEqual(
+            summary["per_skill"]["a"],
+            {"records": 2, "passed": 2, "failed": 0, "incomplete": 0},
+        )
+        self.assertEqual(
+            summary["per_skill"]["b"],
+            {"records": 2, "passed": 0, "failed": 1, "incomplete": 1},
+        )
+        # A repo-wide record belongs to no skill and gets no bucket of its
+        # own: `per_skill` is a list of skills, and `""` is not one.
+        self.assertEqual(sorted(summary["per_skill"]), ["a", "b"])
+        self.assertEqual(summary["totals"]["skills"], 2)
+
+
+class TestTheWriteGuardIsOnlyForTheCommandsThatEarnedIt(unittest.TestCase):
+    """`tolerant`, which appeared nowhere in this suite.
+
+    `structural` and the gate wrote nothing before this record existed, so a
+    repo they cannot write to must not start stopping them. The graded
+    commands are the opposite case on purpose: by the time they write, a run
+    has been paid for. Nothing pinned either half.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+        self.shut = self.repo.root / "shut"
+        self.shut.mkdir()
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_graded_report_that_cannot_be_written_stops_the_run(self) -> None:
+        self.shut.chmod(0o500)
+        self.addCleanup(self.shut.chmod, 0o755)
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.shut / "r.json")]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                cli._write_report({"totals": {}}, "# r\n", args, "routing")
+
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "file modes do not stop this process writing the directory",
+    )
+    def test_a_structural_report_that_cannot_be_written_does_not(self) -> None:
+        self.shut.chmod(0o500)
+        self.addCleanup(self.shut.chmod, 0o755)
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.shut / "r.json")]
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            cli._write_report({"totals": {}}, "# r\n", args, "structural", tolerant=True)
+        self.assertIn("could not write the JSON report", err.getvalue())
+
+    def test_a_gate_that_passed_writes_no_step_summary(self) -> None:
+        # The markdown goes to the step summary only when the gate stopped
+        # the run, because then nothing else will write one. On a gate that
+        # passed, the graded report is along in a moment and this would
+        # only crowd it -- and nothing asserted the condition.
+        summary_path = self.repo.root / "step.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli._structural_or_exit(["alpha"], command="routing")
+        self.assertFalse(summary_path.exists())
+
+    def test_a_gate_that_failed_does_write_one(self) -> None:
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        summary_path = self.repo.root / "step.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                with self.assertRaises(SystemExit):
+                    cli._structural_or_exit(["alpha"], command="routing")
+        self.assertIn("Skill structural", summary_path.read_text(encoding="utf-8"))
+
+
+class TestAWithdrawalIsOnlyForAQuestionThatWasAsked(unittest.TestCase):
+    """The inverse bug, in the places it can still be written.
+
+    Recording `incomplete` for a check the harness never makes is as false
+    as recording `passed` for one it never made, and it costs more than a
+    wrong word: the record covers the `(check, skill)` pair, so a genuine
+    pass elsewhere in the same skill disappears with it.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def status_of(self, records, check: str, skill: str | None) -> list[str]:
+        return [r.status for r in records if r.check == check and r.skill == skill]
+
+    def test_a_fragment_on_a_non_markdown_target_was_never_an_anchor_question(self) -> None:
+        # A `#frag` on a `.png` is skipped even when the file is there --
+        # only markdown declares headings this check can see. So a missing
+        # `.png` leaves nothing unanswered, and saying otherwise claims a
+        # question this harness never asks.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "# Head\n\nSee [a](missing.png#frag) and [b](./SKILL.md#head).\n",
+            encoding="utf-8",
+        )
+        found = references.results(references.collect())
+        self.assertEqual(
+            self.status_of(found, "reference.internal_target", "alpha"), ["failed"]
+        )
+        # And the anchor that does resolve keeps its pass, which the
+        # spurious record would have taken with it.
+        self.assertEqual(
+            self.status_of(found, "reference.internal_anchor", "alpha"), ["passed"]
+        )
+
+    def test_a_fragment_on_a_missing_markdown_target_still_withdraws(self) -> None:
+        # The other side of the same line: markdown is where a heading
+        # would have been looked for.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [a](missing.md#frag).\n",
+            encoding="utf-8",
+        )
+        found = references.results(references.collect())
+        self.assertEqual(
+            self.status_of(found, "reference.internal_anchor", "alpha"), ["incomplete"]
+        )
+
+    def test_a_fragment_on_a_missing_directory_is_not_an_anchor_question(self) -> None:
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [a](gone/#frag).\n",
+            encoding="utf-8",
+        )
+        found = references.results(references.collect())
+        self.assertEqual(
+            self.status_of(found, "reference.internal_anchor", "alpha"), ["passed"]
+        )
+
+
+class TestANarrowedRunAttributesOnlyToTheSkillsItWasAsked(unittest.TestCase):
+    """Whose finding is it, when one skill's folder sits inside another's.
+
+    `markdown_owners` is scope-aware and decides which `(check, skill)`
+    pairs a run expects; the attribution walking back from a file to its
+    skill was not. On a run narrowed to the inner skill the two disagreed,
+    so a finding was filed under the outer skill -- which the run never
+    checked -- and `fill` recorded a pass for the inner one that nothing
+    had looked at.
+    """
+
+    # The outer skill is named so that it sorts BEFORE the inner one.
+    # `_owner` walks the skills in sorted order and takes the first folder
+    # that contains the file, and the outer folder contains the nested
+    # file too -- so with `outer` first, dropping the scope filter gives
+    # the wrong answer. Name them the other way round and the inner skill
+    # is tried first, the right answer falls out by accident, and the test
+    # passes against code that does not scope at all.
+    OUTER = "alpha"
+    INNER = "zeta"
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill(self.OUTER, dataset=tier0_dataset(self.OUTER))
+        self.repo.skill(self.INNER, dataset=tier0_dataset(self.INNER), where=self.OUTER)
+        self.repo.activate(skills_dir="*,*/*", min_positive=0, min_negative=0)
+        (self.repo.root / self.OUTER / self.INNER / "SKILL.md").write_text(
+            f"---\nname: {self.INNER}\ndescription: Does {self.INNER} things.\n---\n\n"
+            "See [x](nowhere.md).\n",
+            encoding="utf-8",
+        )
+
+    def test_the_fixture_can_tell_a_scoped_lookup_from_an_unscoped_one(self) -> None:
+        # Guards the comment above. If the names ever stop sorting this
+        # way, the two tests below pass for the wrong reason.
+        self.assertLess(self.OUTER, self.INNER)
+        self.assertTrue(
+            (self.repo.root / self.OUTER / self.INNER).is_relative_to(
+                self.repo.root / self.OUTER
+            )
+        )
+
+    def test_a_run_scoped_to_the_nested_skill_files_it_under_that_skill(self) -> None:
+        found = references.results(
+            references.collect(skills=[self.INNER]), skills=[self.INNER]
+        )
+        broken = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual([r.skill for r in broken], [self.INNER])
+        # And no record at all for the skill this run was not asked about.
+        self.assertEqual([r for r in found if r.skill == self.OUTER], [])
+
+    def test_a_repo_wide_run_still_attributes_to_the_innermost_skill(self) -> None:
+        found = references.results(references.collect())
+        broken = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual([r.skill for r in broken], [self.INNER])
+
+    def test_a_clean_nested_skill_is_recorded_in_its_own_right(self) -> None:
+        # The pairs a run expects come from `markdown_owners`, and the
+        # records come from the attribution walking back from each file.
+        # If those two disagree, the nested skill has no expected pair, so
+        # a clean one is not recorded at all -- it simply vanishes from the
+        # report rather than passing. Only a *clean* nested skill shows it:
+        # a broken one produces a record either way.
+        (self.repo.root / self.OUTER / self.INNER / "SKILL.md").write_text(
+            f"---\nname: {self.INNER}\ndescription: Does {self.INNER} things.\n---\n\n"
+            "No links here.\n",
+            encoding="utf-8",
+        )
+        found = references.results(references.collect())
+        self.assertEqual(
+            [
+                r.status
+                for r in found
+                if r.check == "reference.internal_target" and r.skill == self.INNER
+            ],
+            ["passed"],
+        )
+
+    def test_a_run_scoped_to_the_outer_skill_files_everything_under_it(self) -> None:
+        # Scoping to the outer skill reads its whole folder, nested skill
+        # included, and the nested skill is not in the room. The record has
+        # to say `alpha`, because `alpha` is the only pair this run expects
+        # -- an attribution that answered `zeta` here would leave `alpha`
+        # with a fabricated pass and `zeta` with a record nothing asked for.
+        found = references.results(
+            references.collect(skills=[self.OUTER]), skills=[self.OUTER]
+        )
+        broken = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual([r.skill for r in broken], [self.OUTER])
+        self.assertEqual([r for r in found if r.skill == self.INNER], [])
+
+
+class TestADatasetCheckIsAskedOnlyOfASkillThatShipsOne(unittest.TestCase):
+    """Which `(check, skill)` pairs the dataset survey expects.
+
+    The comment in `structural_results` states the contract -- "recording
+    the rest as passed would say a file that is not there is well-formed"
+    -- and nothing enforced it. Widening the loop from the skills that ship
+    a dataset to every skill in scope records three checks as passed about
+    a file that does not exist.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.skill("gamma")
+        (self.repo.root / "gamma" / "evals" / "evals.json").unlink(missing_ok=True)
+        self.repo.activate()
+
+    def status_of(self, records, check: str, skill: str | None) -> list[str]:
+        return [r.status for r in records if r.check == check and r.skill == skill]
+
+    def test_a_skill_with_no_dataset_gets_no_record_about_its_contents(self) -> None:
+        found = datasets.structural_results()
+        self.assertEqual(self.status_of(found, "dataset.present", "gamma"), ["failed"])
+        for check in ("dataset.json_valid", "dataset.schema", "dataset.workspace_exists"):
+            self.assertEqual(self.status_of(found, check, "gamma"), [], check)
+        # The skill that does ship one is recorded in full.
+        for check in ("dataset.json_valid", "dataset.schema", "dataset.workspace_exists"):
+            self.assertEqual(self.status_of(found, check, "alpha"), ["passed"], check)
+
+    def test_the_machine_checks_are_asked_of_every_skill(self) -> None:
+        # Unlike the dataset's contents, a machine plan is asked of every
+        # skill in scope: an absent `evals/machine.yml` is the ordinary
+        # case and means the skill schedules no job. Dropping the pairs
+        # made both checks vanish from the report entirely.
+        found = datasets.structural_results()
+        for skill in ("alpha", "gamma"):
+            for check in ("dataset.machine_plan", "dataset.machine_prerequisites"):
+                self.assertEqual(
+                    self.status_of(found, check, skill), ["passed"], f"{check} {skill}"
+                )
+
+
+class TestAReaderWhoStoppedReadingCostsTheRecordNotTheFindings(unittest.TestCase):
+    """`structural | head -1`, and the gate behind a pipe nobody is reading.
+
+    `origin/main` wrote a handful of lines to stdout from `structural` and
+    none at all from the gate, so a dead reader had almost nothing to break.
+    The report this branch adds is what one now breaks on -- and a traceback
+    about a pipe, in place of the findings and the exit code, is the same
+    trade `_unwritable` already refuses for a report that will not write.
+    """
+
+    class DeadPipe(io.StringIO):
+        """A stdout whose reader went away after taking the first line.
+
+        Writes succeed and flushes fail, which is what `| head -1` does to
+        a process: the reader takes its line and exits, and the next flush
+        hits a pipe with no reader.
+
+        `survive` lets the first N flushes through. `cmd_structural` prints
+        the dataset bar with `flush=True` before anything this branch
+        added, and `origin/main` prints and flushes exactly the same line --
+        so a break there is not this branch's doing, and a fixture that
+        broke there would be testing someone else's bug.
+        """
+
+        def __init__(self, survive: int = 0, on_write: bool = False) -> None:
+            super().__init__()
+            self.survive = survive
+            self.on_write = on_write
+            self.flushes = 0
+
+        def flush(self) -> None:
+            self.flushes += 1
+            if self.flushes > self.survive:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        def write(self, text: str) -> int:
+            # A pipe whose buffer is already full fails on the write itself
+            # rather than waiting for a flush, which is what a long report
+            # meets. `print` does not flush a text stream on its own, so a
+            # flush-only stub cannot reach the write path at all.
+            if self.on_write:
+                raise BrokenPipeError(32, "Broken pipe")
+            return super().write(text)
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        self.real_stdout = sys.stdout
+        self.addCleanup(setattr, sys, "stdout", self.real_stdout)
+
+    def test_a_failing_run_still_reports_and_still_exits_one(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "r.json")]
+        )
+        stderr = io.StringIO()
+        # One flush survives: the dataset bar, which `main` prints too.
+        sys.stdout = self.DeadPipe(survive=1)
+        with contextlib.redirect_stderr(stderr):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+        # And stdout was retired. Both of those assertions hold whether or
+        # not the guard runs, because an in-process call never reaches the
+        # interpreter's flush at exit -- which is the only place the swap
+        # matters, and the whole reason this test exists.
+        self.assertNotIsInstance(sys.stdout, self.DeadPipe)
+        sys.stdout.flush()
+
+    def test_a_structural_report_swallows_the_dead_pipe(self) -> None:
+        # The same call with `tolerant=True`, which is what `structural`
+        # and the gate pass. Nothing raises, and stdout is swapped out so
+        # the interpreter's own flush at exit cannot raise either.
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "t.json")]
+        )
+        sys.stdout = self.DeadPipe(on_write=True)
+        cli._write_report({"totals": {}}, "# report\n", args, "structural", tolerant=True)
+        # Retired, not merely different: `setUp` already replaced stdout
+        # with the dead pipe, so "is not the real one" was true before the
+        # call and asserted nothing. What matters is that the replacement
+        # accepts a flush, which the dead pipe does not.
+        self.assertNotIsInstance(sys.stdout, self.DeadPipe)
+        sys.stdout.flush()
+
+    def test_a_gate_that_passed_leaves_stdout_as_it_found_it(self) -> None:
+        # The gate hands the process to a graded run, so whatever it does
+        # to stdout outlives it. Retiring stdout here would swallow that
+        # run's own report -- written strictly, on purpose, because by
+        # then it has been paid for -- and the failure it should raise.
+        # `setUp` leaves alpha failing, which is what the other tests
+        # here need; this one needs a gate that lets the run through.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things when asked.\n---\n\nbody\n",
+            encoding="utf-8",
+        )
+        sys.stdout = self.DeadPipe(on_write=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            cli._structural_or_exit(["alpha"], command="routing")
+        self.assertIsInstance(sys.stdout, self.DeadPipe)
+
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "graded.json")]
+        )
+        with self.assertRaises(BrokenPipeError):
+            cli._write_report({"totals": {}}, "# report\n", args, "routing")
+
+    def test_a_gate_that_stopped_the_run_retires_stdout(self) -> None:
+        # The other path ends the process, so anything still buffered for
+        # a reader that has gone would surface as the interpreter's own
+        # `Exception ignored` at exit, with a status of its own in place
+        # of the 1 this raised.
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        sys.stdout = self.DeadPipe(on_write=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli._structural_or_exit(["alpha"], command="routing")
+        self.assertNotIsInstance(sys.stdout, self.DeadPipe)
+        sys.stdout.flush()
+
+    def test_the_gate_still_stops_the_run_and_says_why(self) -> None:
+        stderr = io.StringIO()
+        sys.stdout = self.DeadPipe()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                cli._structural_or_exit(["alpha"], command="routing")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+
+    def test_a_graded_report_still_raises_on_a_dead_pipe(self) -> None:
+        # The other half of `tolerant`, as everywhere else: a graded run has
+        # been paid for by the time it writes, so it fails loudly instead.
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "g.json")]
+        )
+        sys.stdout = self.DeadPipe(on_write=True)
+        with self.assertRaises(BrokenPipeError):
+            cli._write_report({"totals": {}}, "# report\n", args, "routing")
+
+
+class TestTheExternalSweepRecordsWhatItAskedAndWhatItDidNot(unittest.TestCase):
+    """`--exclude-url`, which decides how much of the check was made.
+
+    "Every external URL answered" is a claim about all of them. An excluded
+    URL was not asked, so a run that excluded one and fetched another has
+    not earned that sentence -- and the partial case is the common one.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def links(self, text: str) -> list:
+        (self.repo.root / "alpha" / "links.md").write_text(text, encoding="utf-8")
+        return references.collect()
+
+    def test_excluding_some_urls_withdraws_the_claim_about_all_of_them(self) -> None:
+        asked: list[str] = []
+
+        def probe(url: str) -> str:
+            asked.append(url)
+            return ""
+
+        found = references.external_results(
+            self.links(
+                "See <https://kept.invalid/a> and <https://dropped.invalid/b>.\n"
+            ),
+            exclude=("dropped\\.invalid",),
+            probe=probe,
+        )
+        self.assertEqual(asked, ["https://kept.invalid/a"])
+        [record] = [r for r in found if r.check == "reference.external_url"]
+        self.assertEqual(record.status, "incomplete")
+        self.assertIn("https://dropped.invalid/b", record.message)
+        self.assertNotIn("https://kept.invalid/a", record.message)
+
+    def test_excluding_nothing_leaves_the_claim_to_be_earned(self) -> None:
+        found = references.external_results(
+            self.links("See <https://kept.invalid/a>.\n"), probe=lambda url: ""
+        )
+        self.assertEqual(found, [])
+
+    def test_a_clean_sweep_is_recorded_as_a_pass_rather_than_as_silence(self) -> None:
+        # `cmd_structural` fills the repo-wide pair after the sweep. Without
+        # that, a run that fetched every URL and found them all answering
+        # says nothing at all about a check it made.
+        self.links("See <https://kept.invalid/a>.\n")
+        output = self.repo.root / "r.json"
+        args = cli.build_parser().parse_args(
+            ["structural", "--external", "--output", str(output)]
+        )
+        with mock.patch.object(references, "_probe", lambda url, **kw: ""):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                code = cli.cmd_structural(args)
+        self.assertEqual(code, 0)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        [record] = [
+            r for r in report["cases"] if r["check"] == "reference.external_url"
+        ]
+        self.assertEqual(record["status"], "passed")
+
+
+class TestTheRepoOwnsItsOwnProse(unittest.TestCase):
+    """`--docs` files belong to the repository, not to any one skill.
+
+    Their records carry `skill: null`, and the pairs a run expects include
+    that owner. Narrowing the expected owners to skills alone makes the two
+    reference checks drop out of a `--docs` run's report entirely -- not
+    passed, not incomplete, absent -- which is the shape a reader cannot
+    tell from "this repo has no prose".
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        (self.repo.root / "README.md").write_text(
+            "# Readme\n\nSee [the skill](alpha/SKILL.md).\n", encoding="utf-8"
+        )
+        self.repo.activate(docs="*.md")
+
+    def status_of(self, records, check: str, skill: str | None) -> list[str]:
+        return [r.status for r in records if r.check == check and r.skill == skill]
+
+    def test_clean_repo_prose_is_recorded_as_passing_under_no_skill(self) -> None:
+        found = references.results(references.collect())
+        for check in ("reference.internal_target", "reference.internal_anchor"):
+            self.assertEqual(self.status_of(found, check, None), ["passed"], check)
+
+    def test_broken_repo_prose_is_recorded_under_no_skill_too(self) -> None:
+        (self.repo.root / "README.md").write_text(
+            "# Readme\n\nSee [gone](./nowhere.md).\n", encoding="utf-8"
+        )
+        found = references.results(references.collect())
+        [bad] = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual(bad.check, "reference.internal_target")
+        self.assertIsNone(bad.skill)
+        self.assertEqual(bad.file, "README.md")
+
+
+class TestAPassingRecordSaysWhichSkillItIsAbout(unittest.TestCase):
+    """The sentence on a `passed` record, which nothing asserted.
+
+    `passed_message` takes the skill so a reader scanning four hundred
+    records can see whose check passed without reading the `skill` field
+    beside it. Passing `None` instead strips the prefix from every
+    structural pass and no test noticed.
+    """
+
+    def test_a_skill_scoped_pass_names_the_skill(self) -> None:
+        repo = Repo(self)
+        repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        repo.activate()
+        passes = {
+            r.check: r.message
+            for r in structure.results()
+            if r.status == checks.PASSED and r.skill == "alpha"
+        }
+        self.assertTrue(passes)
+        for check, message in passes.items():
+            self.assertTrue(message.startswith("alpha: "), f"{check}: {message}")
+
+    def test_a_repo_scoped_pass_has_no_skill_to_name(self) -> None:
+        repo = Repo(self)
+        repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        repo.activate()
+        [found] = [r for r in structure.results() if r.check == "repo.skills_found"]
+        self.assertEqual(found.status, "passed")
+        self.assertEqual(found.message, checks.BY_ID["repo.skills_found"].title + ".")
+
+
+class TestStdoutCanFailInMoreWaysThanAPipe(unittest.TestCase):
+    """A reader that went away is one way stdout stops taking writes.
+
+    A device with no room is another, and an fd closed before the process
+    even started is a third -- CPython sets `sys.stdout` to `None` for that
+    one, so the probe meant to notice a lost stdout was itself the thing
+    that raised. In every case `origin/main` prints its findings and exits
+    1, because it writes nothing to stdout from these paths at all.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+        (self.repo.root / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        self.real_stdout = sys.stdout
+        self.addCleanup(setattr, sys, "stdout", self.real_stdout)
+
+    class FullDisk(io.StringIO):
+        """A stdout with nowhere to put what it is given.
+
+        `survive` lets the first N flushes through, for the same reason
+        `DeadPipe` has it: `cmd_structural` prints the dataset bar with
+        `flush=True` before anything this branch added, and `origin/main`
+        prints and flushes that same line. A fixture that broke there
+        would be pinning behaviour this branch does not own.
+        """
+
+        def __init__(self, survive: int = 0, on_write: bool = False) -> None:
+            super().__init__()
+            self.survive = survive
+            self.on_write = on_write
+            self.flushes = 0
+
+        def write(self, text: str) -> int:
+            if self.on_write:
+                raise OSError(28, "No space left on device")
+            return super().write(text)
+
+        def flush(self) -> None:
+            self.flushes += 1
+            if self.flushes > self.survive:
+                raise OSError(28, "No space left on device")
+
+    def test_a_gate_whose_stdout_is_full_still_says_why_it_stopped(self) -> None:
+        sys.stdout = self.FullDisk(on_write=True)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                cli._structural_or_exit(["alpha"], command="routing")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+
+    def test_a_run_whose_stdout_is_full_still_reports(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "r.json")]
+        )
+        # One flush survives: the dataset bar, which `main` prints too.
+        sys.stdout = self.FullDisk(survive=1)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+
+    def test_stdout_closed_before_the_process_started_is_dead_too(self) -> None:
+        # `skillscope structural 1>&-`. `print` is a silent no-op and
+        # `sys.stdout.flush()` is an AttributeError.
+        sys.stdout = None
+        self.assertTrue(cli._stdout_is_dead())
+
+    def test_a_run_with_no_stdout_at_all_still_reports(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "n.json")]
+        )
+        sys.stdout = None
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 1)
+        self.assertIn("`description` is missing", stderr.getvalue())
+
+    def test_a_tolerant_report_write_swallows_a_full_disk(self) -> None:
+        # `_write_report`'s own guard, which a flush-only fixture cannot
+        # reach: `print` does not flush a text stream, so the prints only
+        # raise where the write itself fails.
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "t.json")]
+        )
+        sys.stdout = self.FullDisk(on_write=True)
+        cli._write_report({"totals": {}}, "# report\n", args, "structural", tolerant=True)
+        self.assertNotIsInstance(sys.stdout, self.FullDisk)
+        sys.stdout.flush()
+
+    def test_a_graded_report_write_does_not_swallow_a_full_disk(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "g.json")]
+        )
+        sys.stdout = self.FullDisk(on_write=True)
+        with self.assertRaises(OSError):
+            cli._write_report({"totals": {}}, "# report\n", args, "routing")
+
+    def test_a_stdout_that_cannot_encode_the_report_keeps_the_findings(self) -> None:
+        # `UnicodeEncodeError` is a `ValueError`, so it slipped past a catch
+        # written for `OSError` alone. The markdown carries the repo path,
+        # and a path with an accent in it cannot go to a stdout under a
+        # legacy encoding -- which took the findings down with the report,
+        # on a run `origin/main` reported normally because it printed no
+        # report at all.
+        # The non-ASCII has to be in the rendered markdown, which is where
+        # the repo path lands. A plain temp directory is pure ASCII, so a
+        # fixture built on one never reaches the encoder at all.
+        accented = self.repo.root / "caf\u00e9"
+        (accented / "alpha").mkdir(parents=True)
+        (accented / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\n---\n\nbody\n", encoding="utf-8"
+        )
+        self.repo.activate(min_positive=0, min_negative=0)
+        cfg = config.build(accented, min_positive=0, min_negative=0)
+        previous = config.use(cfg)
+        self.addCleanup(config.use, previous)
+
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "u.json")]
+        )
+        sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = cli.cmd_structural(args)
+        self.assertEqual(code, 1)
+        self.assertIn("`description` is missing", err.getvalue())
+
+    def test_a_tolerant_write_swallows_an_encoding_error(self) -> None:
+        # The same catch, reached directly, so it cannot stop being
+        # reachable if the fixture above drifts.
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "t2.json")]
+        )
+        narrow = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        sys.stdout = narrow
+        cli._write_report({"totals": {}}, "caf\u00e9\n", args, "structural",
+                          tolerant=True)
+        # Nothing raised, and the stream that could not take it has been
+        # retired, so the interpreter's flush at exit cannot raise either.
+        self.assertIsNot(sys.stdout, narrow)
+        sys.stdout.flush()
+
+    def test_a_graded_report_that_cannot_encode_still_raises(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["structural", "--output", str(self.repo.root / "ug.json")]
+        )
+        sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        with self.assertRaises(UnicodeEncodeError):
+            cli._write_report({"totals": {}}, "caf\u00e9\n", args, "routing")
+
+    def test_a_healthy_stdout_is_not_mistaken_for_a_dead_one(self) -> None:
+        sys.stdout = io.StringIO()
+        self.assertFalse(cli._stdout_is_dead())
+
+
+class TestAWorkspaceFindingNamesTheFileTheCaseCameFrom(unittest.TestCase):
+    """`file` on a workspace failure, for both datasets a skill may ship.
+
+    The unread-file record already gets this right; the failing record did
+    not, and pointed a reader at `evals.json` for a case declared in
+    `extended_evals.json`.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate()
+
+    def workspace_failure(self):
+        found = [
+            r
+            for r in datasets.structural_results()
+            if r.check == "dataset.workspace_exists" and r.status == checks.FAILED
+        ]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_required_dataset_case_names_the_required_dataset(self) -> None:
+        dataset = tier0_dataset("alpha")
+        dataset[EVALUATIONS_KEY][0]["workspace"] = "no-such-dir"
+        (self.repo.root / "alpha" / "evals" / "evals.json").write_text(
+            json.dumps(dataset), encoding="utf-8"
+        )
+        self.assertEqual(self.workspace_failure().file, "alpha/evals/evals.json")
+
+    def test_an_extended_case_names_the_extended_dataset(self) -> None:
+        (self.repo.root / "alpha" / "evals" / "extended_evals.json").write_text(
+            json.dumps(
+                {
+                    EVALUATIONS_KEY: [
+                        {
+                            "id": "a-x0",
+                            TRIGGER_KEY: True,
+                            "prompt": "extended",
+                            "workspace": "no-such-dir",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        found = self.workspace_failure()
+        self.assertEqual(found.file, "alpha/evals/extended_evals.json")
+        self.assertIn("a-x0", found.message)
+
+
+class TestARecordsPathIsTheOneTheRepoWouldUse(unittest.TestCase):
+    """`file` is measured from the repository root, like every other path.
+
+    The sentences go on saying `<skill>/SKILL.md`, which is what stderr has
+    always said. `file` is a different contract -- `docs/usage.md` promises
+    repo-relative, and `datasets` and `references` both derive theirs that
+    way -- and a repo whose skills live under `skills/*` had the structural
+    half naming paths that do not exist, in the same report as two checks
+    whose paths did.
+
+    Every `file`-asserting test before this one put the skill at the repo
+    root, where the two conventions happen to agree.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"), where="skills")
+        self.repo.activate(skills_dir="skills/*", skill_files="card.md",
+                           skill_sections="Owner")
+        (self.repo.root / "skills" / "alpha" / "SKILL.md").write_text(
+            "---\nname: Bad_Name\ndescription: Does alpha things.\n---\n\nbody\n",
+            encoding="utf-8",
+        )
+        (self.repo.root / "skills" / "alpha" / "card.md").write_text(
+            "no sections\n", encoding="utf-8"
+        )
+
+    def test_every_recorded_path_exists_in_the_repo(self) -> None:
+        missing = [
+            (r.check, r.file)
+            for r in structure.results()
+            if r.file and not (self.repo.root / r.file).exists()
+        ]
+        self.assertEqual(missing, [])
+
+    def test_the_skill_md_path_carries_the_glob_prefix(self) -> None:
+        [bad] = [r for r in structure.results() if r.check == "skill.name_pattern"]
+        self.assertEqual(bad.file, "skills/alpha/SKILL.md")
+        # And the sentence is unchanged, which is what stderr shows.
+        self.assertTrue(bad.message.startswith("alpha/SKILL.md:"), bad.message)
+
+    def test_a_required_file_path_carries_it_too(self) -> None:
+        [bad] = [
+            r
+            for r in structure.results()
+            if r.check == "skill.required_section_present"
+        ]
+        self.assertEqual(bad.file, "skills/alpha/card.md")
+
+    def test_a_non_markdown_required_file_carries_it_as_well(self) -> None:
+        # The fourth branch of `_required_results`, which the fixture above
+        # cannot enter because its card is markdown. One of the eight
+        # `_unanswerable` call sites was missed when the repo-relative path
+        # was threaded through, and this is the only one that reaches it.
+        self.repo.reactivate(skills_dir="skills/*", skill_files="card.txt",
+                             skill_sections="Owner")
+        (self.repo.root / "skills" / "alpha" / "card.txt").write_text(
+            "owner: nobody\n", encoding="utf-8"
+        )
+        found = structure.results()
+        # The withdrawals only. A pass that `fill` wrote carries no `file`
+        # at all, because no checker had a file in hand to name.
+        withdrawn = [
+            r
+            for r in found
+            if r.check.startswith("skill.required")
+            and r.skill
+            and r.status == checks.INCOMPLETE
+        ]
+        self.assertTrue(withdrawn)
+        for record in withdrawn:
+            self.assertEqual(record.file, "skills/alpha/card.txt", record.check)
+        self.assertEqual(
+            [r.file for r in found if r.file and not (self.repo.root / r.file).exists()],
+            [],
+        )
+
+    def test_the_structural_and_dataset_halves_agree(self) -> None:
+        # The whole point: one report, one convention.
+        prefixes = {
+            r.file.split("/")[0]
+            for r in structure.results() + datasets.structural_results()
+            if r.file
+        }
+        self.assertEqual(prefixes, {"skills"})
+
+
+class TestASectionThatIsNotThereWasNeverLookedInto(unittest.TestCase):
+    """`skill.required_section_not_empty` for a section that is absent.
+
+    Its three sibling paths -- no file, not markdown, unreadable -- all
+    withdraw this check. Only the missing-section path left it to `fill`,
+    which recorded a card with no sections at all as a card whose every
+    section has something under it.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        self.repo.activate(skill_files="card.md", skill_sections="Owner,License")
+
+    def statuses(self, check: str) -> list[str]:
+        return [r.status for r in structure.results() if r.check == check and r.skill]
+
+    def test_a_card_with_no_sections_withdraws_the_emptiness_check(self) -> None:
+        (self.repo.root / "alpha" / "card.md").write_text("nothing\n", encoding="utf-8")
+        self.assertEqual(
+            self.statuses("skill.required_section_present"), ["failed", "failed"]
+        )
+        self.assertEqual(
+            self.statuses("skill.required_section_not_empty"),
+            ["incomplete", "incomplete"],
+        )
+
+    def test_a_section_that_is_there_but_empty_still_fails(self) -> None:
+        (self.repo.root / "alpha" / "card.md").write_text(
+            "## Owner\n\n## License\n\nMIT\n", encoding="utf-8"
+        )
+        self.assertEqual(self.statuses("skill.required_section_not_empty"), ["failed"])
+
+    def test_a_card_with_everything_passes(self) -> None:
+        (self.repo.root / "alpha" / "card.md").write_text(
+            "## Owner\n\nthe team\n\n## License\n\nMIT\n", encoding="utf-8"
+        )
+        self.assertEqual(self.statuses("skill.required_section_not_empty"), ["passed"])
+
+
+class TestADatasetThisRunNeverOpenedWithdrawsTheIdCheck(unittest.TestCase):
+    """A skill shipping only `extended_evals.json` is never parsed.
+
+    The per-dataset checks are asked of skills that ship the required file,
+    and that is the set this run reads -- so an extended-only skill's ids
+    never enter the pool, and a duplicate living in one was recorded as
+    "no case id is used twice in the repo".
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("beta", dataset=tier0_dataset("beta"))
+        self.repo.skill("alpha")
+        (self.repo.root / "alpha" / "evals" / "evals.json").unlink(missing_ok=True)
+        (self.repo.root / "alpha" / "evals" / "extended_evals.json").write_text(
+            json.dumps({EVALUATIONS_KEY: [{"id": "beta-yes-0", TRIGGER_KEY: True,
+                                           "prompt": "a clash"}]}),
+            encoding="utf-8",
+        )
+        self.repo.activate(min_positive=0, min_negative=0)
+
+    def test_the_repo_wide_id_check_is_withdrawn(self) -> None:
+        [record] = [
+            r
+            for r in datasets.structural_results()
+            if r.check == "dataset.case_ids_unique"
+        ]
+        self.assertEqual(record.status, "incomplete")
+        self.assertIn("extended_evals.json", record.message)
+
+    def test_a_repo_whose_datasets_were_all_read_still_answers(self) -> None:
+        (self.repo.root / "alpha" / "evals" / "extended_evals.json").unlink()
+        [record] = [
+            r
+            for r in datasets.structural_results()
+            if r.check == "dataset.case_ids_unique"
+        ]
+        self.assertEqual(record.status, "passed")
+
+
+class TestASymlinkedFileIsNamedWhereTheScanFoundIt(unittest.TestCase):
+    """One path convention for a file reached through a link.
+
+    `markdown_owners` keys on the path `rglob` handed it and decides which
+    `(check, skill)` pairs a run expects; the attribution and the `file`
+    field used to resolve the link instead. All three now agree on the
+    path the scan walked, which is also the one the sentence quotes.
+    """
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        outside = self.repo.root / "outside"
+        outside.mkdir()
+        (outside / "shared.md").write_text(
+            "# Shared\n\nSee [gone](does-not-exist.md).\n", encoding="utf-8"
+        )
+        try:
+            (self.repo.root / "alpha" / "shared.md").symlink_to(
+                outside / "shared.md"
+            )
+        except (OSError, NotImplementedError) as exc:  # pragma: no cover
+            self.skipTest(f"cannot create a symlink here: {exc}")
+        self.repo.activate(min_positive=0, min_negative=0)
+
+    def test_the_finding_belongs_to_the_skill_whose_folder_holds_the_link(self) -> None:
+        found = references.results(references.collect())
+        targets = [r for r in found if r.check == "reference.internal_target"]
+        self.assertEqual([r.status for r in targets], ["failed"])
+        [bad] = targets
+        self.assertEqual(bad.skill, "alpha")
+        # No second record claiming the skill came through clean.
+        self.assertEqual(
+            [r for r in targets if r.status == checks.PASSED], []
+        )
+
+    def test_the_file_field_and_the_sentence_name_the_same_path(self) -> None:
+        found = references.results(references.collect())
+        [bad] = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual(bad.file, "alpha/shared.md")
+        self.assertTrue(bad.message.startswith("alpha/shared.md:"), bad.message)
+
+
+class TestASymlinkedSkillFolderIsStillThatSkill(unittest.TestCase):
+    """The skill folder itself reached through a link.
+
+    The glob matches the link, so that is the path `cfg.skills` holds and
+    the path `rglob` walks. Resolving it on one side of the comparison and
+    not the other leaves the file belonging to no skill at all.
+    """
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        real = self.repo.root / "shared" / "alpha"
+        (real / "evals").mkdir(parents=True)
+        (real / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Does alpha things.\n---\n\n"
+            "See [gone](nowhere.md).\n",
+            encoding="utf-8",
+        )
+        (self.repo.root / "skills").mkdir()
+        try:
+            (self.repo.root / "skills" / "alpha").symlink_to(
+                real, target_is_directory=True
+            )
+        except (OSError, NotImplementedError) as exc:  # pragma: no cover
+            self.skipTest(f"cannot create a symlink here: {exc}")
+        self.repo.activate(skills_dir="skills/*", min_positive=0, min_negative=0)
+
+    def test_the_finding_is_filed_under_the_skill(self) -> None:
+        found = references.results(references.collect())
+        [bad] = [r for r in found if r.status == checks.FAILED]
+        self.assertEqual(bad.skill, "alpha")
+        self.assertEqual(bad.file, "skills/alpha/SKILL.md")
+
+
+class TestTheGateLineNeverCostsTheExitCode(unittest.TestCase):
+    """`_say`, which writes past Python's buffer.
+
+    `print` queues its bytes and only meets the pipe when the buffer
+    drains; if that fails the bytes stay, and the interpreter's flush as
+    it exits raises on them and forces status 120. A gate that passed
+    behind a reader that had gone away therefore ended a run that
+    `origin/main` ended at 0.
+    """
+
+    def setUp(self) -> None:
+        self.real_stdout = sys.stdout
+        self.addCleanup(setattr, sys, "stdout", self.real_stdout)
+
+    def test_a_refused_write_leaves_nothing_in_the_buffer(self) -> None:
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)  # the reader has gone
+        self.addCleanup(os.close, write_fd)
+        sys.stdout = os.fdopen(write_fd, "w", closefd=False)
+        cli._say("[evals] JSON report: /tmp/x.json")
+        # The telling part: flushing again must not raise. It would if the
+        # line were still queued against a pipe with no reader.
+        sys.stdout.flush()
+
+    def test_a_healthy_stdout_still_gets_the_line(self) -> None:
+        sys.stdout = io.StringIO()
+        cli._say("[evals] JSON report: /tmp/x.json")
+        self.assertEqual(sys.stdout.getvalue(), "[evals] JSON report: /tmp/x.json\n")
+
+    def test_a_stream_with_no_descriptor_still_gets_the_line(self) -> None:
+        # A `StringIO` has no `fileno`, which is the fallback path.
+        sys.stdout = io.StringIO()
+        self.assertRaises(io.UnsupportedOperation, sys.stdout.fileno)
+        cli._say("written anyway")
+        self.assertIn("written anyway", sys.stdout.getvalue())
+
+    def test_no_stdout_at_all_is_survivable(self) -> None:
+        sys.stdout = None
+        cli._say("nowhere to go")
+
+    def test_the_line_lands_after_whatever_was_already_queued(self) -> None:
+        # Writing at the descriptor jumps Python's buffer, so anything
+        # already queued has to be drained first or this line overtakes it.
+        path = Path(tempfile.mkdtemp()) / "out.txt"
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        with path.open("w") as handle:
+            sys.stdout = handle
+            print("queued first", end="\n")  # buffered, not yet on disk
+            cli._say("second")
+        self.assertEqual(
+            path.read_text(encoding="utf-8").splitlines(), ["queued first", "second"]
+        )
+
+    def test_the_gate_writes_its_line_without_poisoning_the_buffer(self) -> None:
+        # The guard is only worth anything if the gate actually uses it.
+        repo = Repo(self)
+        repo.skill("alpha", dataset=tier0_dataset("alpha"))
+        repo.activate()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        self.addCleanup(os.close, write_fd)
+        sys.stdout = os.fdopen(write_fd, "w", closefd=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            cli._write_gate_report([], ["alpha"], "routing")
+        # Nothing queued against the dead pipe, so this cannot raise -- and
+        # nor can the interpreter's own flush as it exits.
+        sys.stdout.flush()
 
 
 def targets(text: str) -> list[str]:

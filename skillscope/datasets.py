@@ -75,10 +75,12 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import checks, config
+from .checks import CheckResult
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -229,7 +231,10 @@ def skills_with_datasets() -> list[str]:
 
 
 def routing_cases(
-    skills: list[str] | tuple[str, ...], errors: list[str] | None = None, *, extended: bool = False
+    skills: list[str] | tuple[str, ...],
+    errors: list[CheckResult] | None = None,
+    *,
+    extended: bool = False,
 ) -> list[Case]:
     """Every prompt a routing run over `skills` grades.
 
@@ -248,32 +253,117 @@ def routing_cases(
     return cases
 
 
+def _relative(path: Path) -> str:
+    """`path` as the repo sees it, for a record's ``file``.
+
+    Absolute for the shared pool, which ships inside this package rather than
+    inside the repo under test -- that is where it really is, and pretending
+    otherwise would point a reader at a file their repo does not have.
+    """
+    try:
+        return path.resolve().relative_to(config.active().root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+# Why a dataset file was not read in full. Recorded where it is known -- in
+# the parser -- because several checks are questions about the whole corpus
+# and cannot be answered from part of it, and only the parser can say whether
+# a part is what it got. Inferring this from "a schema complaint exists" is
+# wrong in both directions: a complaint about an unknown top-level key drops
+# nothing, and a file that never parsed as JSON drops everything without
+# producing a per-case complaint at all.
+@dataclass(frozen=True)
+class UnreadFile:
+    """One file this run did not get to the end of, and what that cost.
+
+    `why` is the site's own sentence rather than a label looked up later.
+    The four ways a dataset goes unread are not the same event -- a file
+    that is not JSON, a top level that is not an object, an `evaluations`
+    key that is not an array, and an entry the schema rejected -- and a
+    record that described all of them as "an evaluation ... was dropped"
+    would be false about three of them.
+
+    `schema_unknown` is separate because only the first of those four
+    leaves the schema unanswered. The other three *are* the schema's
+    answer: the complaint beside this is what the check found.
+    """
+
+    source: Path
+    why: str
+    schema_unknown: bool = False
+
+
+Unread = dict[str | None, list[UnreadFile]]
+
+
+def _unread(
+    seen: Unread | None,
+    skill: str | None,
+    source: Path,
+    why: str,
+    *,
+    schema_unknown: bool = False,
+) -> None:
+    """Note that `source` was not read in full, and what that leaves unknown.
+
+    Called only where content went unread. A file offering no evaluations at
+    all -- an empty array, or no `evaluations` key -- is read in full: nought
+    offered and nought parsed is the whole of it, and withdrawing a check over
+    it would report a corpus as incomplete because part of it is empty.
+    """
+    if seen is not None:
+        seen.setdefault(skill, []).append(UnreadFile(source, why, schema_unknown))
+
+
+def _schema_record(skill: str | None, source: Path) -> Callable[[str], CheckResult]:
+    """A factory turning one schema complaint about `source` into a record.
+
+    The eighteen places that find a malformed evaluation are all one check
+    asked of one file, so they share an id and differ only in the sentence.
+    Handed down rather than rebuilt at each site, so none of them can forget
+    which file it is reading.
+    """
+    file = _relative(source)
+
+    def record(message: str) -> CheckResult:
+        return CheckResult("dataset.schema", skill, checks.FAILED, message, file=file)
+
+    return record
+
+
 def _parse_case(
     entry: object,
     skill: str | None,
     label: str,
-    errors: list[str],
+    errors: list[CheckResult],
+    record: Callable[[str], CheckResult],
     extended: bool = False,
 ) -> Case | None:
-    """Turn one array element into a Case, appending any problems found."""
+    """Turn one array element into a Case, appending any problems found.
+
+    `record` turns one of those problems into the schema record the report
+    keeps. It is handed in rather than built here because the file a case came
+    from, and the skill that owns it, are what the caller knows.
+    """
     if not isinstance(entry, dict):
-        errors.append(f"{label} must be an object.")
+        errors.append(record(f"{label} must be an object."))
         return None
 
     should_trigger = entry.get(TRIGGER_KEY)
     if not isinstance(should_trigger, bool):
-        errors.append(
+        errors.append(record(
             f"{label} needs `{TRIGGER_KEY}`: true if this prompt should activate "
             "the skill that owns this file, false if no skill should fire at all."
-        )
+        ))
         return None
 
     if skill is None and should_trigger:
-        errors.append(
+        errors.append(record(
             f"{label}: the shared pool belongs to no skill, so every evaluation "
             f"in it needs `{TRIGGER_KEY}: false`. A prompt that should trigger a "
             "skill belongs in that skill's dataset."
-        )
+        ))
         return None
 
     allowed = TRIGGER_CASE_KEYS if should_trigger else NO_TRIGGER_CASE_KEYS
@@ -282,28 +372,28 @@ def _parse_case(
     # wrong kind of evaluation, and the reason they are rejected is worth saying.
     misplaced = sorted(unknown & (TRIGGER_CASE_KEYS - NO_TRIGGER_CASE_KEYS))
     if misplaced:
-        errors.append(
+        errors.append(record(
             f"{label} uses {', '.join(f'`{k}`' for k in misplaced)}, which only "
             f"apply when `{TRIGGER_KEY}` is true. An evaluation expecting nothing "
             "to fire is graded on that alone -- no skill is ever loaded for it, "
             "so there is no behavioral phase to assert anything about."
-        )
+        ))
     unknown = sorted(unknown - set(misplaced))
     if unknown:
-        errors.append(
+        errors.append(record(
             f"{label} has unknown key(s): {', '.join(unknown)}. "
             f"Allowed here: {', '.join(sorted(allowed))}."
-        )
+        ))
 
     case_id = entry.get("id")
     if not isinstance(case_id, str) or not case_id.strip():
-        errors.append(f"{label} is missing a non-empty string `id`.")
+        errors.append(record(f"{label} is missing a non-empty string `id`."))
         return None
     case_id = case_id.strip()
 
     prompt = entry.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
-        errors.append(f"{label} (`{case_id}`) is missing a non-empty string `prompt`.")
+        errors.append(record(f"{label} (`{case_id}`) is missing a non-empty string `prompt`."))
         return None
 
     lists: dict[str, list[str]] = {}
@@ -312,20 +402,20 @@ def _parse_case(
         if not isinstance(value, list) or not all(
             isinstance(item, str) and item.strip() for item in value
         ):
-            errors.append(
+            errors.append(record(
                 f"{label} (`{case_id}`): `{key}` must be an array of non-empty strings."
-            )
+            ))
             return None
         lists[key] = [item.strip() for item in value]
 
     workspace = entry.get("workspace")
     if workspace is not None and (not isinstance(workspace, str) or not workspace.strip()):
-        errors.append(f"{label} (`{case_id}`): `workspace` must be a directory path.")
+        errors.append(record(f"{label} (`{case_id}`): `workspace` must be a directory path."))
         return None
 
     note = entry.get("note", "")
     if not isinstance(note, str):
-        errors.append(f"{label} (`{case_id}`): `note` must be a string.")
+        errors.append(record(f"{label} (`{case_id}`): `note` must be a string."))
         return None
 
     return Case(
@@ -347,49 +437,125 @@ def _parse_cases(
     payload: object,
     skill: str | None,
     source: Path,
-    errors: list[str],
+    errors: list[CheckResult],
     extended: bool = False,
+    unread: Unread | None = None,
 ) -> list[Case]:
-    """Turn one parsed dataset file into cases, appending any problems found."""
+    """Turn one parsed dataset file into cases, appending any problems found.
+
+    `unread` collects the files this did not get through, which is a different
+    fact from the complaints in `errors`: a file can be complained about and
+    still be read in full, and a file can be read in part without any one
+    entry being named. Checks over the whole corpus -- every case's workspace,
+    every id in the repo -- depend on the former, so somebody has to say which
+    happened, and here is the only place that knows.
+    """
     where = source.name
+    record = _schema_record(skill, source)
 
     if not isinstance(payload, dict):
-        errors.append(f"{where}: top level must be an object with an `{EVALUATIONS_KEY}` array.")
+        errors.append(
+            record(f"{where}: top level must be an object with an `{EVALUATIONS_KEY}` array.")
+        )
+        # The top level may well have held the evaluations; in this shape
+        # there is no way to tell. Unlike an absent `evaluations` key, this
+        # is not a file known to offer none.
+        _unread(
+            unread,
+            skill,
+            source,
+            "the file's top level is not an object, so no case in it was read",
+        )
         return []
 
     unknown = sorted(set(payload) - DATASET_KEYS)
     if unknown:
-        errors.append(f"{where}: unknown top-level key(s): {', '.join(unknown)}.")
+        # Deliberately not `_unread`. A stray top-level key is a complaint
+        # about the file and costs no evaluation: every one of them is still
+        # read, and the checks over them are still answerable.
+        errors.append(record(f"{where}: unknown top-level key(s): {', '.join(unknown)}."))
 
     raw = payload.get(EVALUATIONS_KEY)
-    if not isinstance(raw, list) or not raw:
-        errors.append(f"{where}: `{EVALUATIONS_KEY}` must be a non-empty array.")
+    if raw is None or (isinstance(raw, list) and not raw):
+        # No evaluations offered. A finding, but not an incomplete read:
+        # nought offered and nought parsed is the whole of the file, and the
+        # checks over a corpus can still answer for the part that is here.
+        # An absent key and an empty array say the same thing, so they are
+        # treated the same way.
+        errors.append(record(f"{where}: `{EVALUATIONS_KEY}` must be a non-empty array."))
+        return []
+    if not isinstance(raw, list):
+        # Something is under the key and it is not a list, so whatever it
+        # holds went unread.
+        errors.append(record(f"{where}: `{EVALUATIONS_KEY}` must be a non-empty array."))
+        _unread(
+            unread,
+            skill,
+            source,
+            f"`{EVALUATIONS_KEY}` is not an array, so no case in it was read",
+        )
         return []
 
     cases: list[Case] = []
     for index, entry in enumerate(raw):
         case = _parse_case(
-            entry, skill, f"{where}: {EVALUATIONS_KEY}[{index}]", errors, extended
+            entry, skill, f"{where}: {EVALUATIONS_KEY}[{index}]", errors, record, extended
         )
         if case is not None:
             cases.append(case)
+    if len(cases) != len(raw):
+        # An entry the schema rejected is dropped before its `workspace` and
+        # its `id` are read, so the checks over those have not seen the file.
+        _unread(
+            unread,
+            skill,
+            source,
+            "an evaluation did not match the schema and was dropped, so not "
+            "every case was read",
+        )
     return cases
 
 
 def _read_dataset(
-    skill: str, path: Path, collected: list[str], extended: bool
+    skill: str,
+    path: Path,
+    collected: list[CheckResult],
+    extended: bool,
+    unread: Unread | None = None,
 ) -> list[Case]:
     """Parse one dataset file, reporting a read or JSON problem as an error."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        collected.append(f"{skill}/{path.name}: invalid JSON: {exc}")
+        collected.append(
+            CheckResult(
+                "dataset.json_valid",
+                skill,
+                checks.FAILED,
+                f"{skill}/{path.name}: invalid JSON: {exc}",
+                file=_relative(path),
+                # The decoder knows exactly where it gave up, and a reader
+                # with a line number does not have to find it again.
+                line=exc.lineno,
+            )
+        )
+        _unread(
+            unread,
+            skill,
+            path,
+            "the file is not valid JSON, so no case in it was read",
+            schema_unknown=True,
+        )
         return []
-    return _parse_cases(payload, skill, path, collected, extended)
+    return _parse_cases(payload, skill, path, collected, extended, unread)
 
 
 def load_dataset(
-    skill: str, errors: list[str] | None = None, *, extended: bool = False
+    skill: str,
+    errors: list[CheckResult] | None = None,
+    *,
+    extended: bool = False,
+    unread: Unread | None = None,
 ) -> list[Case]:
     """Cases for one skill. Raises SystemExit on error unless collecting.
 
@@ -397,42 +563,74 @@ def load_dataset(
     `extended` and the skill ships one. An absent extended dataset is the
     common case and not a problem: the file is optional by design.
     """
-    collected: list[str] = [] if errors is None else errors
+    collected: list[CheckResult] = [] if errors is None else errors
     path = dataset_path(skill)
     if not path.is_file():
-        collected.append(f"{skill}: missing {DATASET_RELPATH.as_posix()}.")
+        collected.append(
+            CheckResult(
+                "dataset.present",
+                skill,
+                checks.FAILED,
+                f"{skill}: missing {DATASET_RELPATH.as_posix()}.",
+                file=_relative(path),
+            )
+        )
         cases: list[Case] = []
     else:
-        cases = _read_dataset(skill, path, collected, False)
+        cases = _read_dataset(skill, path, collected, False, unread)
 
     if extended:
         extra = extended_dataset_path(skill)
         if extra.is_file():
-            cases.extend(_read_dataset(skill, extra, collected, True))
+            cases.extend(_read_dataset(skill, extra, collected, True, unread))
 
     if errors is None and collected:
-        raise SystemExit("error: " + "\n       ".join(collected))
+        raise SystemExit("error: " + "\n       ".join(r.message for r in collected))
     return cases
 
 
-def load_shared_negatives(errors: list[str] | None = None) -> list[Case]:
+def load_shared_negatives(
+    errors: list[CheckResult] | None = None, *, unread: Unread | None = None
+) -> list[Case]:
     """The repo-wide `unrelated` control group."""
-    collected: list[str] = [] if errors is None else errors
+    collected: list[CheckResult] = [] if errors is None else errors
     if not SHARED_NEGATIVES.is_file():
         return []
     try:
         payload = json.loads(SHARED_NEGATIVES.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        collected.append(f"{SHARED_NEGATIVES.name}: invalid JSON: {exc}")
+        collected.append(
+            CheckResult(
+                "dataset.json_valid",
+                None,
+                checks.FAILED,
+                f"{SHARED_NEGATIVES.name}: invalid JSON: {exc}",
+                file=_relative(SHARED_NEGATIVES),
+                line=exc.lineno,
+            )
+        )
+        _unread(
+            unread,
+            None,
+            SHARED_NEGATIVES,
+            "the file is not valid JSON, so no case in it was read",
+            schema_unknown=True,
+        )
         payload = None
-    cases = _parse_cases(payload, None, SHARED_NEGATIVES, collected) if payload is not None else []
+    cases = (
+        _parse_cases(payload, None, SHARED_NEGATIVES, collected, unread=unread)
+        if payload is not None
+        else []
+    )
 
     if errors is None and collected:
-        raise SystemExit("error: " + "\n       ".join(collected))
+        raise SystemExit("error: " + "\n       ".join(r.message for r in collected))
     return cases
 
 
-def load_all_cases(errors: list[str] | None = None, *, extended: bool = False) -> list[Case]:
+def load_all_cases(
+    errors: list[CheckResult] | None = None, *, extended: bool = False
+) -> list[Case]:
     """Every case in the repo: each skill's dataset plus the shared pool.
 
     What the structural checks survey. A routing run grades a subset of it
@@ -475,18 +673,38 @@ def structural_errors(skills: list[str] | None = None) -> list[str]:
     else's file is fixed. The repo-wide answer is what ``skillscope
     structural`` is for, and it is the check CI gates a merge on.
     """
-    errors: list[str] = []
+    return checks.failed(structural_results(skills))
+
+
+def structural_results(skills: list[str] | None = None) -> list[CheckResult]:
+    """A record for every dataset check this run made, passed or not.
+
+    Scoped like :func:`structural_errors`, which is now the failing half of
+    this. A check is recorded against the skill whose dataset it read, so two
+    runs can be compared skill by skill rather than sentence by sentence.
+    """
+    cfg = config.active()
+    errors: list[CheckResult] = []
     scope = declared_skills() if skills is None else sorted(set(skills))
     cases: list[Case] = []
-    for skill in scope:
-        if dataset_path(skill).is_file():
-            cases.extend(load_dataset(skill, errors, extended=True))
-    cases.extend(load_shared_negatives(errors))
+    # Which skills the per-dataset checks actually apply to. A skill with no
+    # dataset is answered by `dataset.present` alone -- recording the rest as
+    # passed would say a file that is not there is well-formed.
+    shipped = [skill for skill in scope if dataset_path(skill).is_file()]
+    unread: Unread = {}
+    for skill in shipped:
+        cases.extend(load_dataset(skill, errors, extended=True, unread=unread))
+    cases.extend(load_shared_negatives(errors, unread=unread))
 
     for case_id in duplicate_ids(cases):
         errors.append(
-            f"duplicate case id `{case_id}`. Ids are repo-wide because routing "
-            "pools every skill's cases into one run."
+            CheckResult(
+                "dataset.case_ids_unique",
+                None,
+                checks.FAILED,
+                f"duplicate case id `{case_id}`. Ids are repo-wide because routing "
+                "pools every skill's cases into one run.",
+            )
         )
 
     for case in cases:
@@ -495,30 +713,235 @@ def structural_errors(skills: list[str] | None = None) -> list[str]:
         if case.workspace and case.skill:
             if not (skill_path(case.skill) / case.workspace).is_dir():
                 errors.append(
-                    f"case `{case.id}`: `workspace` points at "
-                    f"`{case.skill}/{case.workspace}`, which is not a directory."
+                    CheckResult(
+                        "dataset.workspace_exists",
+                        case.skill,
+                        checks.FAILED,
+                        f"case `{case.id}`: `workspace` points at "
+                        f"`{case.skill}/{case.workspace}`, which is not a directory.",
+                        # The file the case was read from. `dataset_path`
+                        # always names `evals.json`, so an extended case's
+                        # failure pointed a reader at a file that does not
+                        # contain it -- the same property the unread-file
+                        # record already gets right.
+                        file=_relative(
+                            extended_dataset_path(case.skill)
+                            if case.extended
+                            else dataset_path(case.skill)
+                        ),
+                    )
                 )
+
+    # A skill that ships only `evals/extended_evals.json` is never parsed:
+    # the per-dataset checks are asked of skills that ship the required
+    # file, and that is the set this reads. Its ids therefore never enter
+    # the pool, so the repo-wide uniqueness check is answering over a
+    # corpus it did not read -- and a duplicate living in such a file was
+    # recorded as "no case id is used twice in the repo".
+    #
+    # Withdrawn rather than read. Reading it would be a different run from
+    # the one `origin/main` makes, and what this change owes is an honest
+    # account of the run as it is.
+    for skill in scope:
+        if skill not in shipped and extended_dataset_path(skill).is_file():
+            _unread(
+                unread,
+                skill,
+                extended_dataset_path(skill),
+                "the skill ships no `evals/evals.json`, so this run does not "
+                "read its extended dataset either",
+            )
+    errors.extend(_unread_results(shipped, unread, repo_wide=skills is None))
 
     for skill in scope:
         errors.extend(
-            tier0_errors(skill, [c for c in cases if c.skill == skill and not c.extended])
+            tier0_results(skill, [c for c in cases if c.skill == skill and not c.extended])
         )
-        # A malformed machine.yml would schedule a job onto a pool with no
-        # runners, which hangs rather than failing. Surface it here, where it
-        # costs seconds.
-        try:
-            plan = machine_plan(skill)
-            # Here rather than at run time for the same reason: a prerequisite
-            # that cannot be parsed, or has no command for a platform the skill
-            # runs on, would otherwise surface as every case of the skill
-            # failing, after paying for the runner.
-            errors.extend(_prerequisite_gaps(skill, plan, machine_prerequisites(skill)))
-        except SystemExit as exc:
-            errors.append(str(exc).removeprefix("error: "))
-    return errors
+        errors.extend(_machine_results(skill))
+
+    required = bool(cfg.min_positive or cfg.min_negative)
+    expected: list[tuple[str, str | None]] = []
+    for skill in scope:
+        expected.append(("dataset.machine_plan", skill))
+        expected.append(("dataset.machine_prerequisites", skill))
+    for skill in shipped:
+        expected.append(("dataset.json_valid", skill))
+        expected.append(("dataset.schema", skill))
+        expected.append(("dataset.workspace_exists", skill))
+    # The skills that ship one, whatever the bar. A skill without a dataset
+    # needs no pair either way: with the bar on, `tier0_results` records the
+    # absence as a failure itself, and with the bar off it is not a finding
+    # at all -- a pair there would have `fill` record "the skill ships the
+    # eval dataset this repo asks for" about a file that is not there, in a
+    # repo that asks for no such file.
+    expected += [("dataset.present", skill) for skill in shipped]
+    if required:
+        expected += [("dataset.tier0_positive", skill) for skill in scope]
+        expected += [("dataset.tier0_negative", skill) for skill in scope]
+    # Repo-wide, and only on a repo-wide run. A scoped gate loads the
+    # skills it is about to install and nothing else, so it cannot say an id
+    # is used once in the repo -- the rest of the corpus was never read, and
+    # `_unread_results` has nothing to withdraw because nothing tried. A
+    # duplicate *within* the scope is still reported: that record is emitted
+    # whether or not the pair is expected. `structure._repo_results` scopes
+    # `repo.skills_found` out the same way.
+    if skills is None:
+        expected.append(("dataset.case_ids_unique", None))
+
+    found = checks.fill(errors, expected)
+    if not required:
+        # The bar is off, so these were never asked. A repo adopting the
+        # structural checks before it has written a dataset needs that to read
+        # as "not asked", not as a coverage bar it quietly met.
+        why = (
+            "This repo sets no `--min-positive` or `--min-negative`, so skills "
+            "are not required to ship `evals/evals.json`. The ones that do are "
+            "still recorded."
+        )
+        found += [
+            checks.not_requested("dataset.present", why),
+            checks.not_requested("dataset.tier0_positive", why),
+            checks.not_requested("dataset.tier0_negative", why),
+        ]
+    return found
+
+
+def _unread_results(
+    shipped: list[str], unread: Unread, *, repo_wide: bool
+) -> list[CheckResult]:
+    """What a dataset the parser did not get through leaves unanswered.
+
+    `unread` is what the parse itself recorded, file by file, rather than an
+    inference drawn from the complaints beside it. The two are not the same
+    fact. A complaint about an unknown top-level key costs no evaluation, so
+    every case in that file was still read and every check over them is still
+    answerable; a file that never parsed as JSON costs all of them without
+    naming one. Reading the complaints instead got both of those backwards.
+
+    Three checks are questions about a corpus rather than about a line:
+
+      * `dataset.schema` -- unanswerable only when the JSON never loaded.
+        There was no document, so nothing in it matched or failed to match.
+        Where the JSON did load, the schema *was* checked, and the complaints
+        are the answer.
+      * `dataset.workspace_exists` -- unanswerable when any case was dropped.
+        A rejected evaluation is discarded before its `workspace` is read, so
+        a dataset with one bad entry and one missing workspace directory used
+        to report the directory check as passed: a real defect, reported
+        clean.
+      * `dataset.case_ids_unique` -- repo-wide, and the only one of the three
+        that a *neighbour's* unread file can withdraw. Ids are pooled across
+        every skill, so a corpus missing one file cannot say an id in it is
+        used once.
+    """
+    records: list[CheckResult] = []
+    for skill in shipped:
+        unfinished = unread.get(skill, [])
+        if not unfinished:
+            continue
+        first = unfinished[0]
+        where = _relative(first.source)
+        if any(entry.schema_unknown for entry in unfinished):
+            entry = next(e for e in unfinished if e.schema_unknown)
+            records.append(
+                CheckResult(
+                    "dataset.schema",
+                    skill,
+                    checks.INCOMPLETE,
+                    f"{_relative(entry.source)}: not checked -- the file is not "
+                    "valid JSON, so there was no document to match against the "
+                    "schema.",
+                    file=_relative(entry.source),
+                )
+            )
+        records.append(
+            CheckResult(
+                "dataset.workspace_exists",
+                skill,
+                checks.INCOMPLETE,
+                f"{where}: not checked -- {first.why}.",
+                file=where,
+            )
+        )
+
+    if unread and repo_wide:
+        # Repo-wide, and only when the run is. Ids are pooled across every
+        # skill, so this is an assertion about the whole catalogue; a scoped
+        # run never loads the rest of it and has no business making one.
+        missing = sorted(
+            _relative(entry.source) for entries in unread.values() for entry in entries
+        )
+        records.append(
+            CheckResult(
+                "dataset.case_ids_unique",
+                None,
+                checks.INCOMPLETE,
+                "not checked -- ids are pooled across the repo, and "
+                f"{len(missing)} file(s) were not read in full: "
+                f"{', '.join(missing)}.",
+            )
+        )
+    return records
+
+
+def _machine_results(skill: str) -> list[CheckResult]:
+    """Whether this skill's ``evals/machine.yml`` would schedule a runnable job.
+
+    A malformed one would schedule a job onto a pool with no runners, which
+    hangs rather than failing. Surfaced here, where it costs seconds.
+    """
+    where = _relative(machine_path(skill))
+    try:
+        plan = machine_plan(skill)
+    except SystemExit as exc:
+        return [
+            CheckResult(
+                "dataset.machine_plan",
+                skill,
+                checks.FAILED,
+                str(exc).removeprefix("error: "),
+                file=where,
+            ),
+            CheckResult(
+                "dataset.machine_prerequisites",
+                skill,
+                checks.INCOMPLETE,
+                f"{where}: not checked -- the machine plan could not be read.",
+                file=where,
+            ),
+        ]
+
+    # Here rather than at run time for the same reason: a prerequisite that
+    # cannot be parsed, or has no command for a platform the skill runs on,
+    # would otherwise surface as every case of the skill failing, after paying
+    # for the runner.
+    try:
+        declared = machine_prerequisites(skill)
+    except SystemExit as exc:
+        return [
+            CheckResult(
+                "dataset.machine_prerequisites",
+                skill,
+                checks.FAILED,
+                str(exc).removeprefix("error: "),
+                file=where,
+            )
+        ]
+    return [
+        CheckResult("dataset.machine_prerequisites", skill, checks.FAILED, gap, file=where)
+        for gap in _prerequisite_gaps(skill, plan, declared)
+    ]
 
 
 def tier0_errors(skill: str, cases: list[Case]) -> list[str]:
+    """Whether `skill` meets this repo's coverage bar, as strings.
+
+    The failing half of :func:`tier0_results`.
+    """
+    return checks.failed(tier0_results(skill, cases))
+
+
+def tier0_results(skill: str, cases: list[Case]) -> list[CheckResult]:
     """Whether `skill` meets this repo's coverage bar.
 
     Counted over the required dataset alone (evals.json). The bar is
@@ -528,35 +951,67 @@ def tier0_errors(skill: str, cases: list[Case]) -> list[str]:
     """
     cfg = config.active()
     required = cfg.min_positive or cfg.min_negative
+    where = _relative(dataset_path(skill))
 
     if not dataset_path(skill).is_file():
         if not required:
             return []
         return [
-            f"{skill}: no eval dataset. Every skill needs "
-            f"`{DATASET_RELPATH.as_posix()}` in its folder with at least "
-            f"{cfg.min_positive} evaluations where `{TRIGGER_KEY}` is true "
-            f"and {cfg.min_negative} where it is false. "
-            "Copy the template from `skillscope template` to start."
+            CheckResult(
+                "dataset.present",
+                skill,
+                checks.FAILED,
+                f"{skill}: no eval dataset. Every skill needs "
+                f"`{DATASET_RELPATH.as_posix()}` in its folder with at least "
+                f"{cfg.min_positive} evaluations where `{TRIGGER_KEY}` is true "
+                f"and {cfg.min_negative} where it is false. "
+                "Copy the template from `skillscope template` to start.",
+                file=where,
+            ),
+            # Nothing to count, so the two coverage checks were not made. A
+            # skill with no dataset must not read as one that met the bar.
+            *(
+                CheckResult(
+                    check,
+                    skill,
+                    checks.INCOMPLETE,
+                    f"{skill}: not checked -- there is no "
+                    f"`{DATASET_RELPATH.as_posix()}` to count.",
+                    file=where,
+                )
+                for check in ("dataset.tier0_positive", "dataset.tier0_negative")
+            ),
         ]
 
     # A dataset that exists is still read against the bar, whatever the bar is.
     # A repo that has turned the requirement off has said it does not yet
     # expect every skill to ship one, not that the ones that do may be empty.
-    errors: list[str] = []
+    errors: list[CheckResult] = []
     positive = sum(1 for c in cases if c.skill_should_trigger)
     negative = len(cases) - positive
     if positive < cfg.min_positive:
         errors.append(
-            f"{skill}: {positive} evaluation(s) with `{TRIGGER_KEY}: true`; "
-            f"this repo asks for at least {cfg.min_positive}. Add prompts a "
-            "real user would type."
+            CheckResult(
+                "dataset.tier0_positive",
+                skill,
+                checks.FAILED,
+                f"{skill}: {positive} evaluation(s) with `{TRIGGER_KEY}: true`; "
+                f"this repo asks for at least {cfg.min_positive}. Add prompts a "
+                "real user would type.",
+                file=where,
+            )
         )
     if negative < cfg.min_negative:
         errors.append(
-            f"{skill}: {negative} evaluation(s) with `{TRIGGER_KEY}: false`; "
-            f"this repo asks for at least {cfg.min_negative}. Add prompts "
-            "close to this skill's domain that should NOT trigger it."
+            CheckResult(
+                "dataset.tier0_negative",
+                skill,
+                checks.FAILED,
+                f"{skill}: {negative} evaluation(s) with `{TRIGGER_KEY}: false`; "
+                f"this repo asks for at least {cfg.min_negative}. Add prompts "
+                "close to this skill's domain that should NOT trigger it.",
+                file=where,
+            )
         )
     return errors
 
