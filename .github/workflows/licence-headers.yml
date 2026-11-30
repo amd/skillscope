@@ -1,0 +1,66 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+name: licence-headers
+
+# Every file opens with the licence header, or is excluded in licenserc.toml
+# with its reason. hawkeye decides, configured by licenserc.toml; this is the
+# same tool, pinned the same way, as ROCm/rocm-cli's licence-header job.
+#
+# Not a required check: that is a repository setting, decided separately. No
+# secrets and a read-only token, so a pull request from a fork runs it too.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  licence-headers:
+    name: Licence headers (hawkeye)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # A pinned prebuilt hawkeye, verified against a SHA-256 recorded here
+      # rather than the release's own .sha256: release assets are mutable, so
+      # a replaced artifact and its co-published checksum would both pass an
+      # upstream-only check. To upgrade, bump the version and replace the hash
+      # with the new release's published one, after confirming the bytes.
+      # tests/test_licence_header_gate.py fails if either pin goes missing.
+      HAWKEYE_VERSION: v7.0.0
+      HAWKEYE_SHA256: 2617b43ec6f871511f7b381e3d34544d6aa47c2468541ca67102d69ff7d0f541
+      HAWKEYE_INSTALL_DIR: ${{ github.workspace }}/.hawkeye-bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache hawkeye binary
+        id: cache-hawkeye
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.HAWKEYE_INSTALL_DIR }}
+          key: ${{ runner.os }}-hawkeye-${{ env.HAWKEYE_VERSION }}-${{ env.HAWKEYE_SHA256 }}
+
+      - name: Install hawkeye
+        if: steps.cache-hawkeye.outputs.cache-hit != 'true'
+        run: |
+          tarball="hawkeye-x86_64-unknown-linux-gnu.tar.xz"
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/fast/hawkeye/releases/download/${HAWKEYE_VERSION}/${tarball}" \
+            -o "${tarball}"
+          echo "${HAWKEYE_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "${HAWKEYE_INSTALL_DIR}"
+          tar -xJf "${tarball}" -C "${HAWKEYE_INSTALL_DIR}" --strip-components=1
+          rm -f "${tarball}"
+
+      # --fail-on-unknown: a file of a type hawkeye has no rule for fails
+      # instead of passing unchecked.
+      - name: Check licence headers
+        run: |
+          "${HAWKEYE_INSTALL_DIR}/hawkeye" check --fail-on-unknown

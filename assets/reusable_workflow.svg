@@ -1,5 +1,10 @@
+<!--
+Copyright Advanced Micro Devices, Inc.
+
+SPDX-License-Identifier: MIT
+-->
+
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="610" viewBox="0 0 1100 610" role="img" aria-label="An evals.json plus a workflow that calls reusable.yml runs Discover Skills, Structural Tests, Routing and Behavioral Tests, then Results">
-<!-- Copyright Advanced Micro Devices, Inc. SPDX-License-Identifier: MIT -->
 <!-- Text outlined from Liberation Sans Narrow and Noto Sans Mono (SIL OFL 1.1). Job names and needs: follow .github/workflows/reusable.yml. -->
 <title>An evals.json plus a workflow that calls reusable.yml runs Discover Skills, Structural Tests, Routing and Behavioral Tests, then Results</title>
 <rect width="1100" height="610" fill="#fff"/>

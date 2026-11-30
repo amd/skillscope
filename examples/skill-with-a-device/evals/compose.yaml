@@ -1,8 +1,6 @@
-###############################################################################
 # Copyright Advanced Micro Devices, Inc.
 #
 # SPDX-License-Identifier: MIT
-###############################################################################
 
 # Example: the sandbox for a skill that needs a GPU and network egress.
 #

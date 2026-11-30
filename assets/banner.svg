@@ -1,5 +1,10 @@
+<!--
+Copyright Advanced Micro Devices, Inc.
+
+SPDX-License-Identifier: MIT
+-->
+
 <svg xmlns="http://www.w3.org/2000/svg" width="1476" height="214" viewBox="0 0 1476 214" role="img" aria-label="Skillgauge: Agent Skill Testing Harness">
-<!-- Copyright Advanced Micro Devices, Inc. SPDX-License-Identifier: MIT -->
 <!-- Text outlined from Liberation Sans Narrow (SIL OFL 1.1). Reads: Skillgauge / Agent Skill Testing Harness. -->
 <title>Skillgauge: Agent Skill Testing Harness</title>
 <rect width="1476" height="214" rx="36" fill="#000"/>

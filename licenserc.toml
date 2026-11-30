@@ -1,0 +1,50 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+# hawkeye licence-header configuration, the same tool and layout ROCm/rocm-cli
+# uses. Run: hawkeye check --fail-on-unknown (the licence-headers workflow
+# passes that flag). Docs: https://github.com/fast/hawkeye
+#
+# Every file hawkeye discovers is checked -- `includes` is empty, which selects
+# all of them, honouring .gitignore -- unless `excludes` names it below with
+# its reason. A file of a type hawkeye has no comment rule for is reported as
+# unsupported, and `--fail-on-unknown` turns that into a failure, so a new file
+# type is a decision made here, not a file the check skips.
+
+# The one header, spelled once. hawkeye renders it in each file's comment
+# style; tests/test_licence_header_gate.py checks this text against the header
+# pyproject.toml carries.
+[header]
+text = """
+Copyright Advanced Micro Devices, Inc.
+
+SPDX-License-Identifier: MIT
+"""
+
+[files]
+includes = []
+
+excludes = [
+  # The licence text itself; a header would amend it.
+  "LICENSE",
+  # JSON and JSON Lines have no comment syntax: the dataset schemas, the
+  # dataset template and the recorded harness fixtures cannot carry a header.
+  "**/*.json",
+  "**/*.jsonl",
+  # A binary image cannot carry a header. No PNG is in the tree today; the
+  # rule is about the type.
+  "**/*.png",
+]
+
+# hawkeye has no built-in rule for Markdown or SVG. Both take an XML comment:
+# Markdown at the top of the file, SVG before the root element, which XML
+# allows. A blank line follows the header in both, as hawkeye writes it.
+[[rules]]
+extensions = ["md", "svg"]
+style_out = "xml"
+
+# Nor for these two dotless files, which take `#` comments.
+[[rules]]
+filenames = [".gitignore", "CODEOWNERS"]
+style_out = "script"
