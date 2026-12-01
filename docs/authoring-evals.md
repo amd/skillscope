@@ -37,7 +37,7 @@ One file, `<your-skill>/evals/evals.json`, holding an `evaluations` array:
 }
 ```
 
-Start from `skillscope template`, which prints a dataset with the shape of each
+Start from `skillgauge template`, which prints a dataset with the shape of each
 kind of evaluation and a comment on what it is for.
 
 Every evaluation is a prompt plus `skill_should_trigger`: `true` if your skill
@@ -110,8 +110,8 @@ tree, so a prompt that mentions a file it was never given sends the agent
 hunting.
 
 The full field reference is
-[`skillscope/schema/evals.schema.json`](../skillscope/schema/evals.schema.json),
-enforced by `skillscope structural`.
+[`skillgauge/schema/evals.schema.json`](../skillgauge/schema/evals.schema.json),
+enforced by `skillgauge structural`.
 
 ## A second dataset, for prompts consumers should not pay for
 
@@ -183,7 +183,7 @@ prerequisites:
   - `--engine claude-code` runs it in each case's container, before the agent
     starts, so the container needs whatever `install` uses: network access for
     a download, which the default sandbox does not have, and a user that can
-    write to `/opt/skillscope`.
+    write to `/opt/skillgauge`.
   - So the same `check` and `install` may run once or many times, and on a
     machine that already has the prerequisite or one that does not. Write
     them to give the same result either way.
@@ -216,7 +216,7 @@ prerequisites:
     value naming it fails before anything is installed when it is missing.
   - `SKILL_CACHE_DIR` is scratch space for what `install` builds. On the host
     it is removed after the skill's last case. In a container it is
-    `/opt/skillscope/cache`. That path is provisional until a skill's image
+    `/opt/skillgauge/cache`. That path is provisional until a skill's image
     is built against it.
 - **An `env` value replaces the variable, it does not extend it.** Any
   other `$` in a value is refused. `PATH` cannot be set here: it would
@@ -224,7 +224,7 @@ prerequisites:
   only that value. Nor can `ANTHROPIC_*`, `CLAUDE_*`, `COPILOT_*` or
   `IS_SANDBOX`, which the agent's harness and model client read for their
   own configuration, or `SKILL_SOURCE_DIR` and `SKILL_CACHE_DIR`, which
-  skillscope sets for the steps itself. Those are the only reserved names.
+  skillgauge sets for the steps itself. Those are the only reserved names.
   `GH_TOKEN` and `GITHUB_TOKEN` can be set, for a skill whose own tools need
   them, but Copilot logs in with them too: on the host, a value set here
   replaces the runner's for that skill's agent. Two prerequisites cannot
@@ -235,7 +235,7 @@ prerequisites:
   with a digit, and a value holds no NUL.
 - **Installing once per image instead of once per case.** Under `claude-code`,
   build your `sandbox:` image so that `check` passes in it without this
-  prerequisite's `env`: run the same `install` at `SKILL_CACHE_DIR=/opt/skillscope/cache`
+  prerequisite's `env`: run the same `install` at `SKILL_CACHE_DIR=/opt/skillgauge/cache`
   and set the same `env` in the image, or install wherever the image's own
   environment already finds it. A source tree the install needs has to be put
   into the image as well.
@@ -306,7 +306,7 @@ A hook that needs the source tree of the repo the skill came from should ask
 for it rather than cloning:
 
 ```python
-from skillscope import sources
+from skillgauge import sources
 
 def setup(workspace, case, ctx):
     source = sources.resolve("my-skill", workspace)
@@ -323,11 +323,11 @@ holds.
 ## Running them
 
 ```bash
-skillscope structural                               # your folder, prose, and dataset
-skillscope behavioral --skill <your-skill>          # your skill, end to end
-skillscope routing --routing-room <your-skill>,<a-neighbour>
-skillscope routing --only <case-id> --keep-logs logs # one case, keeping the transcript
-skillscope staleness --skill <your-skill>           # do your cases still need the skill?
+skillgauge structural                               # your folder, prose, and dataset
+skillgauge behavioral --skill <your-skill>          # your skill, end to end
+skillgauge routing --routing-room <your-skill>,<a-neighbour>
+skillgauge routing --only <case-id> --keep-logs logs # one case, keeping the transcript
+skillgauge staleness --skill <your-skill>           # do your cases still need the skill?
 ```
 
 `staleness` is the one aimed at this file's subject. It runs your behavioral

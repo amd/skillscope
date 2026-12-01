@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Does `skillscope select` still plan what amd/skills planned before the split?
+"""Does `skillgauge select` still plan what amd/skills planned before the split?
 
-Porting `.github/scripts/select_evals.py` into `skillscope select` changed where
+Porting `.github/scripts/select_evals.py` into `skillgauge select` changed where
 every input comes from: skills globs, runner labels, infra paths, and the
 routing set are now flags the caller's workflow passes. The output is supposed
 to be unchanged. This runs both planners over the same sample diffs and prints
@@ -135,7 +135,7 @@ def main(argv: list[str]) -> int:
                     [
                         sys.executable,
                         "-m",
-                        "skillscope",
+                        "skillgauge",
                         "--repo",
                         str(new_root),
                         "select",
@@ -145,7 +145,7 @@ def main(argv: list[str]) -> int:
                         "--no-extended",
                         *SETTINGS,
                     ],
-                    new_root / "skillscope",
+                    new_root / "skillgauge",
                     changed,
                 )
             )

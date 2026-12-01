@@ -32,9 +32,9 @@ from pathlib import Path
 # Run straight from a checkout, without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from skillscope import config  # noqa: E402
+from skillgauge import config  # noqa: E402
 
-RUNS_DIRNAME = Path(".skillscope") / "runs"
+RUNS_DIRNAME = Path(".skillgauge") / "runs"
 
 
 def runs_dir() -> Path:
@@ -286,7 +286,7 @@ def main() -> None:
         "--output",
         help=(
             "Path to write the result JSON file. Defaults to "
-            ".skillscope/runs/<timestamp>-<model>-<effort>.json. "
+            ".skillgauge/runs/<timestamp>-<model>-<effort>.json. "
             "Pass an empty string ('') to skip writing a file."
         ),
     )

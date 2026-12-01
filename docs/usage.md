@@ -4,7 +4,7 @@ Copyright Advanced Micro Devices, Inc.
 SPDX-License-Identifier: MIT
 -->
 
-# Using skillscope
+# Using skillgauge
 
 Everything the [README](../README.md) leaves out: what each check asserts, every
 CLI flag, and every workflow input. For writing a skill's dataset, see
@@ -33,7 +33,7 @@ is in [authoring-evals.md](authoring-evals.md).
 By default a skill needs three evaluations that expect it to fire and two that
 expect it not to, and a skill with no dataset at all fails the structural
 check. That is the bar a new catalogue should hold, and it is the wrong bar for
-an existing one: a repo adopting skillscope over fifty skills written before it
+an existing one: a repo adopting skillgauge over fifty skills written before it
 cannot write two hundred and fifty prompts before its first green run, and the
 alternative it reaches for is to not run the checks. `--min-positive` and
 `--min-negative` lower the bar so the folder, frontmatter and reference checks
@@ -96,12 +96,12 @@ passthrough ([inspect_swe#178][swe178]), so that leg uses inspect's own
 per-sample `cost_limit` instead — and inspect computes a cost only when its
 model registry knows the rate. **It ships no rates for any model.**
 
-So without rates that leg simply runs without a spend cap: skillscope withholds
+So without rates that leg simply runs without a spend cap: skillgauge withholds
 the limit rather than passing one, because inspect validates `cost_limit` up
 front and would refuse the whole run. `meta.max_budget_can_bind` reports which
 happened.
 
-`SKILLSCOPE_MODEL_PRICING` is how. Point it at a JSON file — or pass the JSON
+`SKILLGAUGE_MODEL_PRICING` is how. Point it at a JSON file — or pass the JSON
 directly — mapping each model to its rates in **dollars per million tokens**:
 
 ```json
@@ -110,11 +110,11 @@ directly — mapping each model to its rates in **dollars per million tokens**:
 }
 ```
 
-Keys may be skillscope aliases (`opus`) or inspect model strings;
+Keys may be skillgauge aliases (`opus`) or inspect model strings;
 `cache_read` and `cache_write` default to `0`. A malformed table fails the
 command in the preflight rather than one sample into a graded run.
 
-skillscope deliberately ships no price list of its own. Rates change without
+skillgauge deliberately ships no price list of its own. Rates change without
 notice and differ by contract, and a stale table would hold a run to a number
 nobody agreed while the report claimed the budget was enforced — worse than no
 cap at all. Whatever you configure is recorded in the report as
@@ -132,7 +132,7 @@ wherever its runner happens to have started.
 
 The one thing measured from somewhere else is `--skills-dir` when you do not
 pass it: then it is every directory in the one you ran the command from.
-Standing in a tree of skills and typing `skillscope structural` can only mean
+Standing in a tree of skills and typing `skillgauge structural` can only mean
 these ones, and a repo that keeps them a level down works with a `cd` rather
 than a flag. Under CI the two bases coincide, because the action runs from
 the repo root — so a run with no `--skills-dir` grades the directories at the
@@ -279,11 +279,11 @@ A behavioral run says a skill's cases pass. It cannot say they pass *because
 of* the skill, and those are different claims: an expectation any competent
 agent meets is a measurement of the model with the skill's name on it.
 
-`skillscope staleness` runs the same cases twice, once with the skill
+`skillgauge staleness` runs the same cases twice, once with the skill
 installed and once with nothing installed, and reports which ones moved.
 
 ```bash
-skillscope staleness --skill my-skill
+skillgauge staleness --skill my-skill
 ```
 
 On the default engine this needs `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`
@@ -313,7 +313,7 @@ throughout.
 A `+` marks a half the `--timeout` stopped: that row is a floor, not a
 measurement. Cost reads `n/a` unless the provider supplies pricing, which a
 gateway generally does not and which inspect's own registry supplies for no
-model at all; `SKILLSCOPE_MODEL_PRICING` is the way in. **A missing cost is a
+model at all; `SKILLGAUGE_MODEL_PRICING` is the way in. **A missing cost is a
 missing number and not a zero** -- dollars arrive with a run's final event,
 which a half the bound stopped never reaches, so the half that spent *more*
 is the likelier one to show nothing. Tokens and wall clock are the reliable
@@ -411,7 +411,7 @@ reports are identical whichever you pick.
 | `--engine` | Where it runs | Needs |
 | --- | --- | --- |
 | `host` (default) | the host, under `inspect_ai` | the harness's CLI on `PATH` |
-| `sandbox` | a container, via `inspect_swe` | `skillscope[verify]`, Linux only, and a harness with a sandboxed leg |
+| `sandbox` | a container, via `inspect_swe` | `skillgauge[verify]`, Linux only, and a harness with a sandboxed leg |
 
 `claude-code-no-sandbox` and `claude-code` are the older spellings of `host` and
 `sandbox`. They name an agent as well as a place, so they mean Claude Code, and
@@ -422,8 +422,8 @@ combining one with a different `--harness` is refused.
 | `claude-code` (default) | Claude Code | yes |
 | `copilot` | GitHub Copilot CLI | no |
 
-`--harness` and `--engine` can also come from `$SKILLSCOPE_HARNESS` and
-`$SKILLSCOPE_ENGINE`. Each harness names models its own way and has its own
+`--harness` and `--engine` can also come from `$SKILLGAUGE_HARNESS` and
+`$SKILLGAUGE_ENGINE`. Each harness names models its own way and has its own
 default; `--model opus`, `sonnet` and `haiku` mean the right thing for every
 harness, and CI holds each harness to one model. A report from one harness is its
 own result and is not comparable with another's, and for a harness judged through its
@@ -462,7 +462,7 @@ leg immune by construction: its guest has no `~/.claude` to contribute.
 On Claude Code the host leg reads the CLI's session-init event, so a stray skill
 is named in the report as an extra; the sandboxed leg never sees that event
 (`inspect_swe` does not surface it). Copilot CLI does not announce its skills at
-all, so skillscope asks it what a session would load (`copilot skill list`, no
+all, so skillgauge asks it what a session would load (`copilot skill list`, no
 model call), and a stray skill is named in the report the same way. Even so, the
 host leg refuses to run a routing leg at all unless one of the harness's
 credential variables is set (see [harnesses.md](harnesses.md):
@@ -493,14 +493,14 @@ which were asked for.
 Two separate decisions, made by different people.
 
 **Which provider** is a property of the runner, chosen with
-`SKILLSCOPE_SANDBOX`. Docker by default; `podman` on a host that has that
+`SKILLGAUGE_SANDBOX`. Docker by default; `podman` on a host that has that
 instead; `local` to skip the container. `local` is for working locally rather
 than for CI, because a graded run that quietly dropped its sandbox would report
 the same numbers with none of the isolation.
 
 Podman needs three things, and each was discovered by the next one failing:
 
-* `pip install 'skillscope[podman]'`. The provider is registered by a separate
+* `pip install 'skillgauge[podman]'`. The provider is registered by a separate
   package through an entry point, so the podman binary alone is not enough.
 * `podman-compose`, and `INSPECT_PODMAN_COMPOSE=podman-compose`. Bare
   `podman compose` is a shim that delegates to whichever compose provider it
@@ -548,7 +548,7 @@ one runner per skill:
 ```yaml
 jobs:
   evals:
-    uses: amd/skillscope/.github/workflows/reusable.yml@v0.1.3
+    uses: amd/skillgauge/.github/workflows/reusable.yml@v0.2.0
     secrets:
       api_key: ${{ secrets.ANTHROPIC_API_KEY }}
     with:
@@ -584,8 +584,8 @@ Naming several, and holding them to different bars:
 | `behavioral` | `required` | `required`, `optional`, or `off`. |
 | `runner` | `ubuntu-latest` | `runs-on` for every job: one label, or a JSON array of them. |
 | `min_accuracy` | `1` | The routing bar. `0` reports the score without gating on it. |
-| `min_positive` | (skillscope's own) | Evaluations a skill needs with `skill_should_trigger: true`. |
-| `min_negative` | (skillscope's own) | Evaluations it needs with `skill_should_trigger: false`. Zero for both means a skill need not ship a dataset. |
+| `min_positive` | (skillgauge's own) | Evaluations a skill needs with `skill_should_trigger: true`. |
+| `min_negative` | (skillgauge's own) | Evaluations it needs with `skill_should_trigger: false`. Zero for both means a skill need not ship a dataset. |
 | `api_key` | (none) | The model API key, mapped from the caller's vault. One secret, not the whole set. |
 | `api_key_secret` | `ANTHROPIC_API_KEY` | Name to look up under `secrets: inherit`, if you would rather pass the vault than map one key. |
 | `api_base_url` | (none) | Base URL of the gateway that issued the key. Blank talks to the provider directly. |
@@ -633,7 +633,7 @@ pays for.
 ```yaml
 jobs:
   skill-evals:
-    uses: amd/skillscope/.github/workflows/skill-evals.yml@v0.1.3
+    uses: amd/skillgauge/.github/workflows/skill-evals.yml@v0.2.0
     secrets: inherit
     with:
       routing_room: my-skill,its-neighbour
@@ -660,7 +660,7 @@ jobs:
       # Required, and only grantable here: a called workflow can only lower
       # what its caller passed down.
       id-token: write
-    uses: amd/skillscope/.github/workflows/skill-evals.yml@v0.1.3
+    uses: amd/skillgauge/.github/workflows/skill-evals.yml@v0.2.0
     with:
       api_key_secret: ""
       federation_rule_id: fdrl_...
@@ -672,7 +672,7 @@ jobs:
 To run a single command instead of a pipeline, use the action directly:
 
 ```yaml
-- uses: amd/skillscope@v0.1.3
+- uses: amd/skillgauge@v0.2.0
   with:
     command: structural
 ```
@@ -681,7 +681,7 @@ Deciding what to run by hand is also possible: `select` emits the plan for a
 change as JSON.
 
 ```bash
-skillscope select --since main HEAD
+skillgauge select --since main HEAD
 ```
 
 `--since` takes the two commits a pull request names and works the changed
@@ -694,7 +694,7 @@ path](#configuring-the-repo-under-test) re-runs the whole catalog.
 Pass a list of paths instead when it was worked out some other way:
 
 ```bash
-git diff --name-only main...HEAD | skillscope select --changed
+git diff --name-only main...HEAD | skillgauge select --changed
 ```
 
 ## Versions
@@ -705,7 +705,7 @@ the tag you want to run:
 ```yaml
 jobs:
   evals:
-    uses: amd/skillscope/.github/workflows/reusable.yml@v0.1.3
+    uses: amd/skillgauge/.github/workflows/reusable.yml@v0.2.0
 ```
 
 That tag's checkout is what grades your skills. Bump the ref in that one line
@@ -714,7 +714,8 @@ inside `evals.json`.
 
 `v0.1.1` is the first tag where this holds. At `v0.1.0` every job inside the
 reusable workflow said `uses: amd/skillscope@main`, so pinning that tag ran
-whatever `main` happened to be that morning.
+whatever `main` happened to be that morning. (The `v0.1.x` tags predate the
+rename and spell the repository `amd/skillscope` throughout.)
 
 ## Hand tools
 

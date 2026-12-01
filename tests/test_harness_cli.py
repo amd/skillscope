@@ -23,10 +23,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from skillscope import cli, harness, usage
-from skillscope.engine import sandbox as engine_sandbox
+from skillgauge import cli, harness, usage
+from skillgauge.engine import sandbox as engine_sandbox
 from tests.test_harness_hooks import stub_cli
-from tests.test_skillscope import Repo, tier0_dataset
+from tests.test_skillgauge import Repo, tier0_dataset
 
 RECORDING = Path(__file__).parent / "fixtures" / "harness" / "copilot" / "trigger.jsonl"
 
@@ -122,8 +122,8 @@ class _Copilot(unittest.TestCase):
         self.addCleanup(env.stop)
         for variable in (
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GITHUB_TOKEN",
-            "GITHUB_TOKEN", "CI", "GITHUB_ACTIONS", "SKILLSCOPE_HARNESS",
-            "SKILLSCOPE_ENGINE",
+            "GITHUB_TOKEN", "CI", "GITHUB_ACTIONS", "SKILLGAUGE_HARNESS",
+            "SKILLGAUGE_ENGINE", "SKILLSCOPE_HARNESS", "SKILLSCOPE_ENGINE",
         ):
             os.environ.pop(variable, None)
         usage.reset()
@@ -171,7 +171,7 @@ class TestARoutingRunOnCopilot(_Copilot):
     def test_it_runs_with_no_anthropic_credential(self) -> None:
         self.assertEqual(self.run_routing("--harness", "copilot", whole_room=True), 0)
         # The five cases of the smallest dataset that clears the coverage bar,
-        # and the five negatives skillscope adds to every room. The recording
+        # and the five negatives skillgauge adds to every room. The recording
         # activates the skill every time, so the three positives are right and
         # the seven negatives are false triggers.
         self.assertEqual((self.totals()["graded"], self.totals()["passed"]), (10, 3))
@@ -240,7 +240,7 @@ class TestARoutingRunOnCopilot(_Copilot):
         )
 
     def test_the_harness_can_come_from_the_environment(self) -> None:
-        with mock.patch.dict(os.environ, {"SKILLSCOPE_HARNESS": "copilot"}):
+        with mock.patch.dict(os.environ, {"SKILLGAUGE_HARNESS": "copilot"}):
             self.run_routing("--skip-preflight")
         self.assertEqual(self.meta()["harness"], "copilot")
 
@@ -270,7 +270,7 @@ class TestTheAdviceForAContaminatedRoom(unittest.TestCase):
     """The report tells the reader what would clean the room, for the agent that ran."""
 
     def advice(self, name: str) -> str:
-        from skillscope import routing
+        from skillgauge import routing
 
         return routing._isolate_advice({"meta": {"harness": name}})
 
@@ -289,7 +289,7 @@ class TestTheAdviceForAContaminatedRoom(unittest.TestCase):
         # name in the text that is not one the harness reads would fail here.
         import re
 
-        from skillscope import harness as harnesses
+        from skillgauge import harness as harnesses
 
         subject = harnesses.get("copilot")
         named = re.findall(r"`([A-Z][A-Z0-9_]+)`", self.advice("copilot"))
@@ -337,7 +337,7 @@ class TestWhatIsRefusedBeforeAnythingRuns(_Copilot):
     def test_a_sandboxed_run_of_such_a_harness_is_refused_below_the_cli_too(self) -> None:
         # `routing.run` is a public entry point; `cli.resolve_leg` is not the
         # only thing standing between a caller and the Claude Code container.
-        from skillscope.engine import routing
+        from skillgauge.engine import routing
 
         with self.assertRaises(SystemExit) as raised:
             routing.run(
@@ -392,7 +392,7 @@ class TestTheRoomOnCopilot(_Copilot):
         # The other warning needs a room with two skills and one of them missing,
         # which this fixture does not have, so render the report it wrote with that
         # one field set. Claude Code's report keeps its own wording.
-        from skillscope import routing
+        from skillgauge import routing
 
         summary = json.loads(self.report.read_text(encoding="utf-8"))
         summary["skills_missing_from_session"] = ["a-staged-skill"]
@@ -407,7 +407,7 @@ class TestTheRoomOnCopilot(_Copilot):
     def test_the_check_is_counted_against_the_subprocess_limit(self) -> None:
         # It starts a real process beside the case's own, so it must be inside the
         # limiter that bounds those, not a second unaccounted pool next to it.
-        from skillscope.engine import no_sandbox
+        from skillgauge.engine import no_sandbox
 
         inside: list[bool] = []
         held: list[int] = []
@@ -511,7 +511,8 @@ class TestABehavioralRunOnCopilot(unittest.TestCase):
         self.addCleanup(env.stop)
         for variable in (
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GITHUB_TOKEN",
-            "GITHUB_TOKEN", "CI", "GITHUB_ACTIONS", "SKILLSCOPE_HARNESS", "SKILLSCOPE_ENGINE",
+            "GITHUB_TOKEN", "CI", "GITHUB_ACTIONS", "SKILLGAUGE_HARNESS", "SKILLGAUGE_ENGINE",
+            "SKILLSCOPE_HARNESS", "SKILLSCOPE_ENGINE",
         ):
             os.environ.pop(variable, None)
         usage.reset()
@@ -545,7 +546,7 @@ class TestABehavioralRunOnCopilot(unittest.TestCase):
     def test_each_judge_question_is_counted_against_the_subprocess_limit(self) -> None:
         # The same limiter the agent's own process is under. A regression that took the
         # judge out of it would not fail anything else here: the run would still pass.
-        from skillscope.engine import no_sandbox
+        from skillgauge.engine import no_sandbox
 
         held: list[int] = []
         inside: list[bool] = []
@@ -579,7 +580,7 @@ class TestABehavioralRunOnCopilot(unittest.TestCase):
     def test_the_run_is_held_to_the_limit_a_real_model_gets(self) -> None:
         # inspect is handed a model that reaches no provider, whose own limit is a
         # test value a single real run exceeds and loses its transcript to.
-        from skillscope.engine import behavioral
+        from skillgauge.engine import behavioral
 
         real = behavioral.build_task
         limits: list[int] = []
@@ -656,7 +657,9 @@ class TestResolvingTheLeg(unittest.TestCase):
         env = mock.patch.dict(os.environ, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        for variable in ("SKILLSCOPE_HARNESS", "SKILLSCOPE_ENGINE"):
+        for variable in (
+            "SKILLGAUGE_HARNESS", "SKILLGAUGE_ENGINE", "SKILLSCOPE_HARNESS", "SKILLSCOPE_ENGINE",
+        ):
             os.environ.pop(variable, None)
 
     def leg(self, engine, harness_name):
@@ -682,9 +685,9 @@ class TestResolvingTheLeg(unittest.TestCase):
         self.assertEqual(self.leg("host", "copilot"), ("claude-code-no-sandbox", "copilot"))
 
     def test_the_environment_supplies_what_the_command_line_did_not(self) -> None:
-        os.environ["SKILLSCOPE_HARNESS"] = "copilot"
+        os.environ["SKILLGAUGE_HARNESS"] = "copilot"
         self.assertEqual(self.leg(None, None), ("claude-code-no-sandbox", "copilot"))
-        os.environ["SKILLSCOPE_ENGINE"] = "claude-code"
+        os.environ["SKILLGAUGE_ENGINE"] = "claude-code"
         # An environment that contradicts itself is refused like a command line.
         with self.assertRaises(SystemExit):
             cli.resolve_leg(None, None)

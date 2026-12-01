@@ -55,8 +55,8 @@ Things to know about `copilot` before reading its numbers:
 
 ## What a harness provides
 
-A harness is a subclass of `skillscope.harness.Harness`, registered in
-`skillscope/harness/__init__.py`.
+A harness is a subclass of `skillgauge.harness.Harness`, registered in
+`skillgauge/harness/__init__.py`.
 
 | Member | What it is |
 | --- | --- |
@@ -108,8 +108,8 @@ is written once for every harness.
 
 ## Adding a harness
 
-1. Subclass `Harness` in `skillscope/harness/<name>.py`, fill in the members
-   above, and register it in `skillscope/harness/__init__.py`.
+1. Subclass `Harness` in `skillgauge/harness/<name>.py`, fill in the members
+   above, and register it in `skillgauge/harness/__init__.py`.
 2. Record two real runs of the CLI, headless, on a trivial skill: one where it
    activates the skill and finishes, one where it finishes without activating
    one. Scrub tokens and paths. Put them in

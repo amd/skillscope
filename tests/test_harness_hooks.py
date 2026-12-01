@@ -22,9 +22,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from skillscope import deadline, harness
-from skillscope.harness import base as base_module
-from skillscope.harness import copilot as copilot_module
+from skillgauge import deadline, harness
+from skillgauge.harness import base as base_module
+from skillgauge.harness import copilot as copilot_module
 
 
 def stub_cli(test: unittest.TestCase, name: str, script: str) -> None:
@@ -526,7 +526,7 @@ class TestThePreflight(unittest.TestCase):
         self.assertEqual(ran["auto_update"], "false")
 
     def test_output_that_is_not_utf8_is_read_not_fatal(self) -> None:
-        from skillscope.harness import base
+        from skillgauge.harness import base
 
         proc = base._run_bounded(
             [sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes([111, 107, 32, 255, 254]))"],
@@ -574,7 +574,7 @@ class TestReadingWhatTheAgentLeftBehind(unittest.IsolatedAsyncioTestCase):
     """`judge.artifacts` itself, against a stub sandbox: the part a mock hides."""
 
     async def read(self, read_images: bool) -> tuple[list[str], list[tuple[str, bytes]], list[str]]:
-        from skillscope.engine import judge
+        from skillgauge.engine import judge
 
         read: list[str] = []
 
@@ -586,7 +586,7 @@ class TestReadingWhatTheAgentLeftBehind(unittest.IsolatedAsyncioTestCase):
         box.read_file = read_file
         resolve = mock.AsyncMock(side_effect=lambda path: path)
         with mock.patch("inspect_ai.util.sandbox", lambda *a, **k: box), \
-                mock.patch("skillscope.engine.tools.resolve", resolve):
+                mock.patch("skillgauge.engine.tools.resolve", resolve):
             described, images = await judge.artifacts(
                 ["out/cat.png", "notes.md"], read_images=read_images
             )
@@ -608,7 +608,7 @@ class TestTheJudgeCountsAgainstTheSubprocessLimit(unittest.IsolatedAsyncioTestCa
     async def test_each_question_is_asked_inside_the_limiter(self) -> None:
         import contextlib
 
-        from skillscope.engine import judge, no_sandbox
+        from skillgauge.engine import judge, no_sandbox
 
         held: list[int] = []
         inside: list[bool] = []
@@ -637,7 +637,7 @@ class TestTheJudgeNamesWhatItCannotShow(unittest.IsolatedAsyncioTestCase):
     """A harness judge sees text only; an image artifact is named in the question."""
 
     async def grade(self, images: list[tuple[str, bytes]]) -> tuple[tuple[bool, str], list[str]]:
-        from skillscope.engine import judge
+        from skillgauge.engine import judge
 
         asked: list[str] = []
 
@@ -667,7 +667,7 @@ class TestTheJudgeNamesWhatItCannotShow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.read_with.kwargs, {"read_images": False})
 
     async def test_a_grader_and_a_complete_together_are_refused(self) -> None:
-        from skillscope.engine import judge
+        from skillgauge.engine import judge
 
         async def complete(question: str) -> str:
             return "{}"

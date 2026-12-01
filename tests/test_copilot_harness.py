@@ -22,8 +22,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from skillscope import harness, routing, usage
-from skillscope.engine import no_sandbox
+from skillgauge import harness, routing, usage
+from skillgauge.engine import no_sandbox
 
 FIXTURES = Path(__file__).parent / "fixtures" / "harness" / "copilot"
 

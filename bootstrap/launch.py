@@ -2,10 +2,10 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Run one skillscope command from the composite action's own checkout.
+"""Run one skillgauge command from the composite action's own checkout.
 
 Callers pin a tag on the action or on a reusable workflow in this repo
-(``amd/skillscope@v0.1.3``, ``.../reusable.yml@v0.1.3``). This script installs
+(``amd/skillgauge@v0.2.0``, ``.../reusable.yml@v0.2.0``). This script installs
 *that* checkout with ``uvx`` and execs the command. It does not fetch some
 other ref: the ``uses:`` pin is the harness.
 
@@ -14,14 +14,14 @@ Linux, Windows, and macOS runners, self-hosted and not.
 
 Configuration arrives as environment variables, set from the action's inputs:
 
-    SKILLSCOPE_COMMAND      the subcommand, e.g. "structural"
-    SKILLSCOPE_ARGS         further arguments, shell-quoted
-    SKILLSCOPE_REPO         root of the repo under test (default ".")
-    SKILLSCOPE_SKILLS       globs naming the directories that are skills
-    SKILLSCOPE_STDIN        a file to feed the command on stdin
-    SKILLSCOPE_ACTION_PATH  this action's checkout (always set under Actions)
+    SKILLGAUGE_COMMAND      the subcommand, e.g. "structural"
+    SKILLGAUGE_ARGS         further arguments, shell-quoted
+    SKILLGAUGE_REPO         root of the repo under test (default ".")
+    SKILLGAUGE_SKILLS       globs naming the directories that are skills
+    SKILLGAUGE_STDIN        a file to feed the command on stdin
+    SKILLGAUGE_ACTION_PATH  this action's checkout (always set under Actions)
 
-Everything else a run needs is passed straight through in SKILLSCOPE_ARGS,
+Everything else a run needs is passed straight through in SKILLGAUGE_ARGS,
 unread, so a new CLI flag does not require a matching action input.
 """
 
@@ -40,6 +40,9 @@ VERSION_PATTERN = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.MULT
 
 
 def _env(name: str, default: str = "") -> str:
+    # No fallback to the pre-0.2.0 SKILLSCOPE_* spelling here: action.yml
+    # sets every one of these, empty when its input is, so a fallback could
+    # never fire. The package's own readers keep one (skillgauge/envvars.py).
     return os.environ.get(name, default).strip()
 
 
@@ -58,8 +61,8 @@ def _summarize(text: str) -> None:
 
 
 def action_root() -> Path:
-    """The skillscope checkout this action is running from."""
-    override = _env("SKILLSCOPE_ACTION_PATH")
+    """The skillgauge checkout this action is running from."""
+    override = _env("SKILLGAUGE_ACTION_PATH")
     if override:
         return Path(override).expanduser().resolve()
     return Path(__file__).resolve().parent.parent
@@ -74,7 +77,7 @@ def packaged_version(checkout: Path) -> str:
     lets a caller confirm from the log that the pin did what they meant.
     """
     try:
-        text = (checkout / "skillscope" / "__init__.py").read_text(encoding="utf-8")
+        text = (checkout / "skillgauge" / "__init__.py").read_text(encoding="utf-8")
     except OSError:
         return ""
     found = VERSION_PATTERN.search(text)
@@ -82,16 +85,16 @@ def packaged_version(checkout: Path) -> str:
 
 
 def main() -> int:
-    repo = Path(_env("SKILLSCOPE_REPO", ".") or ".").expanduser().resolve()
-    command = _env("SKILLSCOPE_COMMAND")
+    repo = Path(_env("SKILLGAUGE_REPO", ".") or ".").expanduser().resolve()
+    command = _env("SKILLGAUGE_COMMAND")
     if not command:
-        raise SystemExit("error: no skillscope command given.")
+        raise SystemExit("error: no skillgauge command given.")
 
     source = action_root()
     if not (source / "pyproject.toml").is_file():
         raise SystemExit(
             f"error: {source} has no pyproject.toml. The action must run from "
-            "a skillscope checkout (for example amd/skillscope@v0.1.3)."
+            "a skillgauge checkout (for example amd/skillgauge@v0.2.0)."
         )
     version = packaged_version(source) or "unknown"
 
@@ -99,18 +102,18 @@ def main() -> int:
         "uvx",
         "--from",
         str(source),
-        "skillscope",
+        "skillgauge",
         *shlex.split(command),
-        *shlex.split(_env("SKILLSCOPE_ARGS")),
+        *shlex.split(_env("SKILLGAUGE_ARGS")),
     ]
-    print(f"[skillscope] {version} from {source}: {' '.join(cmd)}", flush=True)
+    print(f"[skillgauge] {version} from {source}: {' '.join(cmd)}", flush=True)
 
-    stdin_path = _env("SKILLSCOPE_STDIN")
+    stdin_path = _env("SKILLGAUGE_STDIN")
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
-    # `SKILLSCOPE_REPO` because the input may be relative -- `repo: fixture` --
+    # `SKILLGAUGE_REPO` because the input may be relative -- `repo: fixture` --
     # and the child runs from the repo it names, where resolving that same
     # relative path again lands a directory deeper.
-    child_env = {**os.environ, "SKILLSCOPE_REPO": str(repo)}
+    child_env = {**os.environ, "SKILLGAUGE_REPO": str(repo)}
     try:
         proc = subprocess.Popen(
             cmd,
@@ -145,7 +148,7 @@ def main() -> int:
     # last line of output is that answer. A command that prints a report leaves
     # a harmless last line here and is read from the step summary instead.
     _emit("stdout", captured[-1] if captured else "")
-    _summarize(f"<sub>skillscope <code>{command}</code> ran at <code>{version}</code>.</sub>")
+    _summarize(f"<sub>skillgauge <code>{command}</code> ran at <code>{version}</code>.</sub>")
     return code
 
 

@@ -8,7 +8,7 @@ name: reusable
 #
 #   jobs:
 #     evals:
-#       uses: amd/skillscope/.github/workflows/reusable.yml@v0.1.3
+#       uses: amd/skillgauge/.github/workflows/reusable.yml@v0.2.0
 #       secrets:
 #         api_key: ${{ secrets.ANTHROPIC_API_KEY }}
 #       with:
@@ -67,10 +67,10 @@ name: reusable
 #           Ocp-Apim-Subscription-Key: $API_KEY
 #
 # The `uses:` pin on this workflow is the harness that runs. GitHub does not
-# let a reusable workflow interpolate that pin into `uses: amd/skillscope@...`,
+# let a reusable workflow interpolate that pin into `uses: amd/skillgauge@...`,
 # so each job checks out this repository at `job.workflow_sha` (the commit the
 # caller referenced) and runs the composite action from that tree. Pinning
-# `@v0.1.3` grades with v0.1.3, `@main` grades with main, and a branch grades
+# `@v0.2.0` grades with v0.2.0, `@main` grades with main, and a branch grades
 # with that branch -- so there is no release ritual and nothing to keep in step.
 
 on:
@@ -110,7 +110,7 @@ on:
       min_positive:
         description: >-
           Evaluations a skill needs with `skill_should_trigger: true`. Blank
-          uses skillscope's own default. Zero for both this and min_negative
+          uses skillgauge's own default. Zero for both this and min_negative
           means a skill need not ship a dataset at all, which is how a
           catalogue adopts these checks before it has written one. It lives
           here, in the workflow, because the bar a skill is measured against is
@@ -120,7 +120,7 @@ on:
       min_negative:
         description: >-
           Evaluations a skill needs with `skill_should_trigger: false`. Blank
-          uses skillscope's own default. See min_positive.
+          uses skillgauge's own default. See min_positive.
         type: string
         default: ""
       min_accuracy:
@@ -182,15 +182,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       # One glob per line is how a list wants to be written in YAML, and commas
-      # are what every skillscope flag takes. Accept both, pass on one.
+      # are what every skillgauge flag takes. Accept both, pass on one.
       - name: Read the skill list
         id: globs
         shell: python
@@ -217,7 +217,7 @@ jobs:
       # everything else that runs against it.
       - name: List the skills
         id: found
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: list-skills
           skills: ${{ steps.globs.outputs.globs }}
@@ -254,7 +254,7 @@ jobs:
                   f"error: no skill with a dataset under {os.environ['GLOBS']}. "
                   "A skill is a directory holding a SKILL.md, and it is graded "
                   "here once it also has an evals/evals.json beside it -- "
-                  "`skillscope template` prints one to start from. Check the "
+                  "`skillgauge template` prints one to start from. Check the "
                   "paths in `skills`, which are relative to the repository root."
               )
 
@@ -269,7 +269,7 @@ jobs:
           if summary:
               with open(summary, "a", encoding="utf-8") as out:
                   out.write(
-                      "### skillscope\n\n"
+                      "### skillgauge\n\n"
                       + " &middot; ".join(f"{k}: **{v}**" for k, v in steps.items())
                       + "\n\n| skill |\n| --- |\n"
                       + "\n".join(f"| `{skill}` |" for skill in skills)
@@ -290,15 +290,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Check every skill's structure
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: structural
           # `!= ''` rather than the bare truthiness the inputs above use:
@@ -335,22 +335,22 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Resolve the model credentials
         env:
           EXPECT_KEY: ${{ inputs.routing != 'off' && (inputs.api_key_secret != '' || secrets.api_key != '') }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           API_CUSTOM_HEADERS: ${{ inputs.api_custom_headers }}
-        run: python .skillscope-action/skillscope/credentials.py --reusable
+        run: python .skillgauge-action/skillgauge/credentials.py --reusable
 
       - name: Run the routing eval for ${{ matrix.skill }}
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: routing
           # One skill in the room, named, so the score is about this skill alone
@@ -398,22 +398,22 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Check out skillscope
+      - name: Check out skillgauge
         uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .skillscope-action
+          path: .skillgauge-action
 
       - name: Resolve the model credentials
         env:
           EXPECT_KEY: ${{ inputs.behavioral != 'off' && (inputs.api_key_secret != '' || secrets.api_key != '') }}
           API_BASE_URL: ${{ inputs.api_base_url }}
           API_CUSTOM_HEADERS: ${{ inputs.api_custom_headers }}
-        run: python .skillscope-action/skillscope/credentials.py --reusable
+        run: python .skillgauge-action/skillgauge/credentials.py --reusable
 
       - name: Run the behavioral cases for ${{ matrix.skill }}
-        uses: ./.skillscope-action
+        uses: ./.skillgauge-action
         with:
           command: behavioral
           args: >-

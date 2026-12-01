@@ -8,7 +8,9 @@ build/
 dist/
 *.egg-info/
 
-# Reports and kept transcripts, written into the repo under test
+# Reports and kept transcripts, written into the repo under test. The second
+# is where they went before the rename to skillgauge.
+.skillgauge/
 .skillscope/
 
 # inspect's own run transcripts, wherever a tool was invoked from. Committing
@@ -17,4 +19,4 @@ dist/
 tools/logs/
 
 # Nested checkout of this repo, used by the reusable workflows in CI
-.skillscope-action/
+.skillgauge-action/
