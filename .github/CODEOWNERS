@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Code owners for Skillscope.
+# Code owners for Skillgauge.
 #
 # The last matching pattern wins, so the catch-all below must stay first if any
 # path-specific overrides are added later.

@@ -4,7 +4,7 @@ Copyright Advanced Micro Devices, Inc.
 SPDX-License-Identifier: MIT
 -->
 
-# Contributing to Skillscope
+# Contributing to Skillgauge
 
 Thank you for helping. This page covers how to report a problem, how to set up
 a checkout, which checks a change has to pass, and what happens in review.
@@ -17,21 +17,21 @@ By taking part in this project you agree to abide by the
 ## Issues
 
 Problems and requests are tracked as
-[GitHub Issues](https://github.com/amd/skillscope/issues). Search the existing
+[GitHub Issues](https://github.com/amd/skillgauge/issues). Search the existing
 ones first. Pick the template that matches:
 
 | Template | Use it when |
 | --- | --- |
-| Bug report | Skillscope itself breaks: a crash, a wrong error message, a flag or workflow input that does not do what [docs/usage.md](docs/usage.md) says. |
+| Bug report | Skillgauge itself breaks: a crash, a wrong error message, a flag or workflow input that does not do what [docs/usage.md](docs/usage.md) says. |
 | Eval failure | A verdict looks wrong: a case passes or fails when it should not, a score changes between identical runs, or the judge disagrees with what the agent visibly did. |
-| Skill support request | You have a skill Skillscope cannot grade yet: a layout it does not find, an expectation the dataset cannot express, hardware or prerequisites it cannot provide. |
-| Feature request | You want something else Skillscope does not do yet: a check, a harness, an engine, a workflow input, a report field. |
+| Skill support request | You have a skill Skillgauge cannot grade yet: a layout it does not find, an expectation the dataset cannot express, hardware or prerequisites it cannot provide. |
+| Feature request | You want something else Skillgauge does not do yet: a check, a harness, an engine, a workflow input, a report field. |
 
-An eval failure is about Skillscope's verdict, not about the skill. If the
+An eval failure is about Skillgauge's verdict, not about the skill. If the
 grading is right and the skill is what misbehaves, report it to the repo that
 owns the skill.
 
-Skillscope ships no skills. To propose a new skill, or to report a problem with
+Skillgauge ships no skills. To propose a new skill, or to report a problem with
 one in the AMD catalog, use the
 [amd/skills issue templates](https://github.com/amd/skills/issues/new/choose).
 
@@ -73,9 +73,9 @@ pull request:
 
 | CI job | Run it locally with |
 | --- | --- |
-| Unused imports and locals | `ruff check --select F401,F841 skillscope tests tools` |
+| Unused imports and locals | `ruff check --select F401,F841 skillgauge tests tools` |
 | Unit tests | `python -m unittest discover -s tests -t .` |
-| Action against a throwaway repo (its step that checks this repo's own references) | `python -m skillscope structural --docs '*.md,docs/**/*.md'` |
+| Action against a throwaway repo (its step that checks this repo's own references) | `python -m skillgauge structural --docs '*.md,docs/**/*.md'` |
 | Sandbox machinery | `python tools/sandbox_smoketest.py <fixture> --skill <name> --expect-sandbox docker`, against a fixture repo the workflow builds inline |
 
 The unit suite runs on Ubuntu and Windows with Python 3.10 and 3.12. It grades
@@ -132,13 +132,16 @@ is unrelated to your change; say so in the pull request if you believe it is.
 ## Releases and the public interface
 
 The version is declared in two places, `pyproject.toml` and
-`skillscope/__init__.py`, and `test_the_packaged_version_matches_the_module`
-fails when they differ, so bump both together. A release is a `vX.Y.Z` tag plus
-a GitHub release. This repository has no release workflow, so a maintainer
-creates both by hand.
+`skillgauge/__init__.py`, and `test_the_packaged_version_matches_the_module`
+fails when they differ, so bump both together, along with the `@vX.Y.Z` pins in
+the docs and examples. A release is a `vX.Y.Z` tag plus a GitHub release.
+Pushing the tag runs [publish.yml](.github/workflows/publish.yml), which
+refuses a tag that is not on `main` or does not match the package version,
+then waits for a maintainer to approve the `pypi` deployment before uploading
+the package to PyPI. The GitHub release is still created by hand.
 
-People pin those tags, for example `reusable.yml@v0.1.3` in the
-[README](README.md) and `amd/skillscope@v0.1.3` in [action.yml](action.yml). The
+People pin those tags, for example `reusable.yml@v0.2.0` in the
+[README](README.md) and `amd/skillgauge@v0.2.0` in [action.yml](action.yml). The
 inputs of `.github/workflows/reusable.yml` and `action.yml`, and the
 command-line flags, are therefore a public interface: callers pass them by name.
 Renaming or removing one breaks every caller on an older tag, so a change that
