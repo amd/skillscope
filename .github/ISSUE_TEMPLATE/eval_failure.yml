@@ -11,7 +11,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        This template is for when **Skillscope's grading** looks wrong. If the grading is right and the skill is what misbehaves, report it to the repo that owns the skill. If Skillscope crashes or errors out before it reaches a verdict, use the *Bug report* template.
+        This template is for when **Skillgauge's grading** looks wrong. If the grading is right and the skill is what misbehaves, report it to the repo that owns the skill. If Skillgauge crashes or errors out before it reaches a verdict, use the *Bug report* template.
 
         Remove secrets, internal hostnames and private paths from transcripts and reports before pasting them.
 
@@ -52,17 +52,17 @@ body:
   - type: textarea
     id: details
     attributes:
-      label: What Skillscope reported, and why you think it is wrong
+      label: What Skillgauge reported, and why you think it is wrong
       description: |
-        Paste the case, the verdict, and the evidence: the relevant part of the report (the markdown summary, or the JSON under `.skillscope/runs/`) and of the agent's transcript. For an unstable verdict, say how many runs you compared and what each gave.
+        Paste the case, the verdict, and the evidence: the relevant part of the report (the markdown summary, or the JSON under `.skillgauge/runs/`) and of the agent's transcript. For an unstable verdict, say how many runs you compared and what each gave.
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: Skillscope version
-      description: The ref your workflow pins (e.g. `reusable.yml@v0.1.3`), or the output of `python -c "import skillscope; print(skillscope.__version__)"`, or a commit.
+      label: Skillgauge version
+      description: The ref your workflow pins (e.g. `reusable.yml@v0.2.0`), or the output of `python -c "import skillgauge; print(skillgauge.__version__)"`, or a commit.
     validations:
       required: true
 
