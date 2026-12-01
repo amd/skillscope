@@ -69,8 +69,15 @@ class Problems(unittest.TestCase):
         errors = checker.problems(*self.ok, alive={"3.12"})
         self.assertTrue(any("end-of-life" in e for e in errors))
 
+    def test_a_pending_version_is_allowed_to_be_undeclared_but_not_declared(self) -> None:
+        alive = {"3.11", "3.12", "3.13"}
+        self.assertEqual(checker.problems(*self.ok, alive=alive, pending={"3.13": "x"}), [])
+        declared = ("3.11", {"3.11", "3.13"}, {"3.11", "3.13"}, "3.11")
+        errors = checker.problems(*declared, alive=alive, pending={"3.13": "x"})
+        self.assertTrue(any("pending" in e and "3.13" in e for e in errors))
+
     def test_a_supported_version_that_is_not_declared_is_caught(self) -> None:
-        errors = checker.problems(*self.ok, alive={"3.11", "3.12", "3.13"})
+        errors = checker.problems(*self.ok, alive={"3.11", "3.12", "3.13"}, pending={})
         self.assertTrue(any("not declared" in e and "3.13" in e for e in errors))
 
 

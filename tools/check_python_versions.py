@@ -25,6 +25,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+# Supported upstream, but a dependency cannot be installed on it yet, so it is
+# deliberately not declared. Remove an entry when it is added to the
+# classifiers and the CI matrix.
+PENDING = {
+    # `agent-client-protocol<1` (see pyproject.toml) has no distribution for it.
+    "3.15": "agent-client-protocol<1",
+}
+
+
 def _minor(v):
     return tuple(int(x) for x in v.split("."))
 
@@ -73,7 +82,7 @@ def supported_upstream(cycles, today):
     return alive
 
 
-def problems(floor, classified, matrix, badge, alive=None):
+def problems(floor, classified, matrix, badge, alive=None, pending=PENDING):
     errors = []
     if min(classified, key=_minor, default=None) != floor:
         errors.append(f"lowest classifier is not the floor {floor}: {sorted(classified, key=_minor)}")
@@ -84,8 +93,11 @@ def problems(floor, classified, matrix, badge, alive=None):
     if alive is not None:
         if floor not in alive:
             errors.append(f"floor {floor} is end-of-life; supported upstream: {sorted(alive, key=_minor)}")
-        if alive - classified:
-            errors.append(f"supported upstream but not declared: {sorted(alive - classified, key=_minor)}")
+        undeclared = alive - classified - set(pending)
+        if undeclared:
+            errors.append(f"supported upstream but not declared: {sorted(undeclared, key=_minor)}")
+        if set(pending) & classified:
+            errors.append(f"declared although listed as pending: {sorted(set(pending) & classified, key=_minor)}")
         if classified - alive:
             errors.append(f"declared but end-of-life or unreleased: {sorted(classified - alive, key=_minor)}")
     return errors
