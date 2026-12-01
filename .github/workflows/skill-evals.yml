@@ -226,12 +226,25 @@ on:
         description: "JSON runs-on for the routing job. Needs to reach the model API."
         type: string
         default: '"ubuntu-latest"'
+      # These two are the run's budget, not the job's: each is passed to the
+      # CLI as `--timeout`, and the job's own `timeout-minutes` is set five
+      # minutes above it. That order is deliberate. The CLI stops itself in
+      # time to run inspect's cleanup and write a report saying how far it
+      # got; GitHub's cap kills the runner and leaves nothing behind, so it
+      # has to be the outer of the two. The five minutes are for checkout,
+      # Python and the claude CLI install, which happen before the budget
+      # starts and which GitHub's cap counts.
       routing_timeout_minutes:
-        description: "Cap on the routing job. Each case is killed as soon as its decision is visible."
+        description: >-
+          Minutes the routing eval may run for. Each case is killed as soon as
+          its decision is visible, so this bounds the whole set rather than
+          any one case.
         type: number
         default: 40
       behavior_timeout_minutes:
-        description: "Cap on one behavioral leg. These install models and can take a while."
+        description: >-
+          Minutes one behavioral leg may run for. These install models and can
+          take a while.
         type: number
         default: 45
       python_version:
@@ -342,6 +355,12 @@ jobs:
       scoped: ${{ steps.plan.outputs.scoped }}
       scoped_any: ${{ steps.plan.outputs.scoped_any }}
       skipped: ${{ steps.plan.outputs.skipped }}
+      # One caller input each, arrived at twice: seconds for the CLI's
+      # `--timeout`, minutes for the job's cap above it.
+      routing_seconds: ${{ steps.budgets.outputs.routing_seconds }}
+      routing_job_minutes: ${{ steps.budgets.outputs.routing_job_minutes }}
+      behavior_seconds: ${{ steps.budgets.outputs.behavior_seconds }}
+      behavior_job_minutes: ${{ steps.budgets.outputs.behavior_job_minutes }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -356,6 +375,63 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .skillgauge-action
+
+      # Each timeout input turns into two numbers, worked out here because
+      # GitHub's expressions cannot do arithmetic -- a plus sign in one is a
+      # syntax error, not a sum. One Python step is also the only place the
+      # two can be kept in step with each other, and `discover` is where a bad
+      # value becomes one quick failure rather than one per matrix leg.
+      #
+      # Zero is rejected rather than passed on, because it is the one value
+      # that would reach the CLI as something else entirely: `--timeout 0`
+      # turns the bound off, and the job would then hold an unbounded run
+      # inside a cap of five minutes. A caller who wants a long leg says a big
+      # number; there is no way to ask for no bound at all, and SETUP_MINUTES
+      # is why there should not be one.
+      - name: Work out the timeout budgets
+        id: budgets
+        shell: python
+        env:
+          ROUTING_TIMEOUT_MINUTES: ${{ inputs.routing_timeout_minutes }}
+          BEHAVIOR_TIMEOUT_MINUTES: ${{ inputs.behavior_timeout_minutes }}
+        run: |
+          import os
+          import sys
+
+          # What the job's own cap allows for on top of the eval's budget:
+          # checkout, Python, and `npm install -g @anthropic-ai/claude-code`,
+          # none of which the CLI's `--timeout` is running yet. Comfortably
+          # more than those take, and it has to stay above
+          # `deadline.GRACEFUL_RESERVE_S` so the CLI always has room to stop
+          # itself and write a report before GitHub kills the runner.
+          SETUP_MINUTES = 5
+
+          budgets, bad = {}, []
+          for name in ("routing", "behavior"):
+              raw = os.environ[name.upper() + "_TIMEOUT_MINUTES"]
+              try:
+                  minutes = float(raw)
+              except ValueError:
+                  minutes = 0.0
+              if minutes <= 0:
+                  bad.append(f"{name}_timeout_minutes: {raw!r}")
+                  continue
+              budgets[name] = minutes
+          if bad:
+              sys.exit(
+                  "error: a timeout is how many minutes the eval may run for, "
+                  "and has to be above zero. Got " + "; ".join(bad) + "."
+              )
+
+          lines = []
+          for name, minutes in budgets.items():
+              # Seconds for the CLI, minutes for GitHub, from one number.
+              lines.append(f"{name}_seconds={minutes * 60:g}")
+              lines.append(f"{name}_job_minutes={minutes + SETUP_MINUTES:g}")
+
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("\n".join(lines) + "\n")
 
       # Repeated wherever a repo also gates on the structural checks, because
       # the two workflows can be scheduled in either order and an expensive run
@@ -538,7 +614,8 @@ jobs:
     needs: discover
     if: needs.discover.outputs.routing == 'true'
     runs-on: ${{ fromJSON(inputs.routing_runner) }}
-    timeout-minutes: ${{ inputs.routing_timeout_minutes }}
+    # The backstop, not the bound: `--timeout` below is what stops the run.
+    timeout-minutes: ${{ fromJSON(needs.discover.outputs.routing_job_minutes) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -583,6 +660,7 @@ jobs:
           # the way a shell would, and a comma-separated list a caller wrote
           # with spaces in it would otherwise arrive as several arguments.
           args: >-
+            --timeout '${{ needs.discover.outputs.routing_seconds }}'
             --routing-room '${{ inputs.routing_room }}'
             --min-accuracy '${{ inputs.min_accuracy }}'
             ${{ needs.discover.outputs.extended }}
@@ -613,7 +691,8 @@ jobs:
     needs: discover
     if: needs.discover.outputs.default_any == 'true'
     runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: ${{ inputs.behavior_timeout_minutes }}
+    # The backstop, not the bound: `--timeout` below is what stops the run.
+    timeout-minutes: ${{ fromJSON(needs.discover.outputs.behavior_job_minutes) }}
     strategy:
       # One skill / OS failing should not hide the others' results.
       fail-fast: false
@@ -654,6 +733,7 @@ jobs:
         with:
           command: behavioral
           args: >-
+            --timeout '${{ needs.discover.outputs.behavior_seconds }}'
             --skill '${{ matrix.skill }}' ${{ needs.discover.outputs.extended }}
             ${{ inputs.min_positive != '' && format('--min-positive ''{0}''', inputs.min_positive) || '' }}
             ${{ inputs.min_negative != '' && format('--min-negative ''{0}''', inputs.min_negative) || '' }}
@@ -671,7 +751,8 @@ jobs:
     needs: discover
     if: needs.discover.outputs.scoped_any == 'true'
     runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: ${{ inputs.behavior_timeout_minutes }}
+    # The backstop, not the bound: `--timeout` below is what stops the run.
+    timeout-minutes: ${{ fromJSON(needs.discover.outputs.behavior_job_minutes) }}
     environment:
       name: ${{ matrix.environment }}
     strategy:
@@ -714,6 +795,7 @@ jobs:
         with:
           command: behavioral
           args: >-
+            --timeout '${{ needs.discover.outputs.behavior_seconds }}'
             --skill '${{ matrix.skill }}' ${{ needs.discover.outputs.extended }}
             ${{ inputs.min_positive != '' && format('--min-positive ''{0}''', inputs.min_positive) || '' }}
             ${{ inputs.min_negative != '' && format('--min-negative ''{0}''', inputs.min_negative) || '' }}

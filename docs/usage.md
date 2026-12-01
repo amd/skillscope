@@ -84,6 +84,21 @@ whole command. Routing adds `--jobs`, `--case-timeout`, `--max-tool-calls`,
 `--max-budget-usd`, `--keep-logs`, and `--min-accuracy`. `--help` is the
 authority on all of them.
 
+### How long a leg may run
+
+`--timeout` is the command's own bound, and in CI it is the one that matters.
+Both workflows take the budget as minutes -- `routing_timeout_minutes` and
+`behavioral_timeout_minutes`, `behavior_timeout_minutes` in `skill-evals.yml`
+-- pass it to the run as `--timeout`, and set the job's own `timeout-minutes`
+a few minutes above it to cover checkout, Python and the `claude` install.
+
+That order is deliberate, and worth knowing when you pick a number. A run
+stopped by its own `--timeout` unwinds through inspect's cleanup and reports
+how far it got. A job killed by GitHub's cap reports nothing at all, so the
+cap is kept as the outer of the two and should not be thought of as the
+bound. Raising the budget raises both; there is no way to ask for no bound,
+because an unbounded run inside a job cap is the case that reports nothing.
+
 ### Making `--max-budget-usd` bind on `claude-code`
 
 The two engines enforce the spend cap differently, and only one of them works
@@ -583,6 +598,8 @@ Naming several, and holding them to different bars:
 | `routing` | `required` | `required`, `optional`, or `off`. |
 | `behavioral` | `required` | `required`, `optional`, or `off`. |
 | `runner` | `ubuntu-latest` | `runs-on` for every job: one label, or a JSON array of them. |
+| `routing_timeout_minutes` | `40` | Minutes a routing leg may run for. Reaches the run as `--timeout`. |
+| `behavioral_timeout_minutes` | `45` | Minutes one behavioral leg may run for. Reaches the run as `--timeout`. |
 | `min_accuracy` | `1` | The routing bar. `0` reports the score without gating on it. |
 | `min_positive` | (skillgauge's own) | Evaluations a skill needs with `skill_should_trigger: true`. |
 | `min_negative` | (skillgauge's own) | Evaluations it needs with `skill_should_trigger: false`. Zero for both means a skill need not ship a dataset. |

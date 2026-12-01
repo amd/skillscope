@@ -292,6 +292,196 @@ class TestEveryRunStepIsPortable(unittest.TestCase):
                 )
 
 
+class TestTheConfiguredTimeoutIsTheRealOne(unittest.TestCase):
+    """A caller's timeout has to reach the CLI, not just GitHub's job cap.
+
+    Both workflows used to bound a graded leg with `timeout-minutes` alone and
+    pass no `--timeout`, so every run was really held to
+    `deadline.DEFAULT_TIMEOUT_S` whatever the caller asked for. Raising the
+    input changed nothing and nothing said so: two behavioral legs died at
+    `exceeded --timeout of 900s` inside a 45 minute cap, having passed every
+    case they reached.
+
+    So one number now becomes two, in one Python step per workflow, and the
+    order of the two is the point. The CLI's bound is the inner one: it stops
+    the run in time to write a report saying how far it got. GitHub's cap is
+    the outer one, and it kills the runner with nothing to show. A change that
+    narrows the gap between them, or drops either number, takes the report
+    back out of an overrun -- which is what these assert against.
+    """
+
+    WORKFLOWS = (".github/workflows/reusable.yml", ".github/workflows/skill-evals.yml")
+
+    # The step that turns one input into both numbers, per workflow.
+    BUDGET_STEPS = {
+        ".github/workflows/reusable.yml": ("discover", "matrix"),
+        ".github/workflows/skill-evals.yml": ("discover", "budgets"),
+    }
+
+    # Named differently in the two workflows, and each is a caller's input.
+    LEGS = {
+        ".github/workflows/reusable.yml": ("routing", "behavioral"),
+        ".github/workflows/skill-evals.yml": ("routing", "behavior"),
+    }
+
+    def workflow(self, relative: str) -> dict:
+        import yaml
+
+        return yaml.safe_load((REPO_ROOT / relative).read_text(encoding="utf-8"))
+
+    def budget_step(self, relative: str) -> dict:
+        job, step_id = self.BUDGET_STEPS[relative]
+        steps = self.workflow(relative)["jobs"][job]["steps"]
+        [step] = [s for s in steps if s.get("id") == step_id]
+        return step
+
+    def run_budgets(self, relative: str, **minutes: str) -> tuple[subprocess.CompletedProcess, dict]:
+        """Run the real step with the inputs a caller would have given."""
+        step = self.budget_step(relative)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output"
+            out_path.touch()
+            env = {
+                **os.environ,
+                # Only the budget half of reusable.yml's step cares about
+                # these, but it runs as one script, so it needs them all.
+                "FOUND": json.dumps(["alpha"]),
+                "GLOBS": "./*",
+                "STRUCTURAL": "required",
+                "ROUTING": "required",
+                "BEHAVIORAL": "required",
+                "GITHUB_OUTPUT": str(out_path),
+            }
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            for leg, value in minutes.items():
+                env[leg.upper() + "_TIMEOUT_MINUTES"] = value
+            result = subprocess.run(
+                [sys.executable, "-c", step["run"]], env=env,
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            written = dict(
+                line.split("=", 1)
+                for line in out_path.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+        return result, written
+
+    def defaults(self, relative: str) -> dict:
+        inputs = self.workflow(relative)[True]["workflow_call"]["inputs"]
+        return {
+            leg: str(inputs[f"{leg}_timeout_minutes"]["default"])
+            for leg in self.LEGS[relative]
+        }
+
+    def test_one_input_becomes_the_cli_bound_and_the_job_cap(self) -> None:
+        for relative in self.WORKFLOWS:
+            with self.subTest(relative):
+                legs = self.LEGS[relative]
+                result, written = self.run_budgets(
+                    relative, **{leg: "30" for leg in legs}
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for leg in legs:
+                    self.assertEqual(written[f"{leg}_seconds"], "1800")
+                    self.assertGreater(float(written[f"{leg}_job_minutes"]), 30)
+
+    def test_the_job_cap_leaves_the_cli_room_to_report(self) -> None:
+        # The gap between the two is what the CLI spends stopping itself:
+        # `deadline.GRACEFUL_RESERVE_S` before the wall it raises
+        # KeyboardInterrupt so inspect can unwind and the report can be
+        # written. A gap narrower than that reserve means GitHub arrives
+        # first and the overrun says only that it overran.
+        for relative in self.WORKFLOWS:
+            with self.subTest(relative):
+                legs = self.LEGS[relative]
+                _, written = self.run_budgets(relative, **{leg: "30" for leg in legs})
+                for leg in legs:
+                    slack = float(written[f"{leg}_job_minutes"]) * 60 - float(
+                        written[f"{leg}_seconds"]
+                    )
+                    self.assertGreater(
+                        slack, deadline.GRACEFUL_RESERVE_S,
+                        f"{relative}: {leg} leaves {slack:g}s between the CLI "
+                        f"bound and the job cap, less than the "
+                        f"{deadline.GRACEFUL_RESERVE_S:g}s the CLI needs to "
+                        "stop itself and write a report.",
+                    )
+
+    def test_a_timeout_of_zero_is_refused_rather_than_disabling_the_bound(self) -> None:
+        # `--timeout 0` turns the CLI's bound off, which inside a job cap of
+        # the budget plus a few minutes is the worst of both: no report, and
+        # a shorter wall than anyone asked for.
+        for relative in self.WORKFLOWS:
+            with self.subTest(relative):
+                legs = self.LEGS[relative]
+                minutes = {leg: "30" for leg in legs}
+                minutes[legs[0]] = "0"
+                result, _ = self.run_budgets(relative, **minutes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{legs[0]}_timeout_minutes", result.stderr)
+
+    def test_a_timeout_that_is_not_a_number_is_refused(self) -> None:
+        for relative in self.WORKFLOWS:
+            with self.subTest(relative):
+                legs = self.LEGS[relative]
+                minutes = {leg: "30" for leg in legs}
+                minutes[legs[0]] = "soon"
+                result, _ = self.run_budgets(relative, **minutes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{legs[0]}_timeout_minutes", result.stderr)
+
+    def test_every_graded_leg_passes_the_budget_it_was_given(self) -> None:
+        seconds = re.compile(r"--timeout '\$\{\{ needs\.discover\.outputs\.(\w+)_seconds \}\}'")
+        cap = re.compile(r"\$\{\{ fromJSON\(needs\.discover\.outputs\.(\w+)_job_minutes\) \}\}")
+        for relative in self.WORKFLOWS:
+            document = self.workflow(relative)
+            for name, job in document["jobs"].items():
+                graded = [
+                    step for step in job.get("steps", [])
+                    if step.get("with", {}).get("command") in ("routing", "behavioral")
+                ]
+                if not graded:
+                    continue
+                with self.subTest(f"{relative}:{name}"):
+                    [step] = graded
+                    from_args = seconds.search(step["with"]["args"])
+                    self.assertIsNotNone(
+                        from_args,
+                        f"{relative}: job {name!r} grades skills without passing "
+                        "--timeout, so it runs under the CLI default whatever "
+                        "the caller configured.",
+                    )
+                    from_cap = cap.search(str(job.get("timeout-minutes", "")))
+                    self.assertIsNotNone(
+                        from_cap,
+                        f"{relative}: job {name!r} does not derive its "
+                        "timeout-minutes from the same input, so the two can "
+                        "disagree again.",
+                    )
+                    self.assertEqual(
+                        from_args.group(1), from_cap.group(1),
+                        f"{relative}: job {name!r} bounds the CLI with "
+                        f"{from_args.group(1)!r} and the job with "
+                        f"{from_cap.group(1)!r}. One input, or they drift.",
+                    )
+
+    def test_the_defaults_are_what_the_inputs_say(self) -> None:
+        # The defaults are the whole fix for a caller who sets nothing: before
+        # it, every leg ran to 900s however the input read.
+        for relative in self.WORKFLOWS:
+            with self.subTest(relative):
+                defaults = self.defaults(relative)
+                result, written = self.run_budgets(relative, **defaults)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for leg, minutes in defaults.items():
+                    self.assertEqual(
+                        float(written[f"{leg}_seconds"]), float(minutes) * 60
+                    )
+                    self.assertGreater(
+                        float(written[f"{leg}_seconds"]), deadline.DEFAULT_TIMEOUT_S
+                    )
+
+
 class TestTheResultsJobReadsWhyALegWasHeldBack(unittest.TestCase):
     """skill-evals.yml's `results` step, run on the plan's `skipped` list.
 
