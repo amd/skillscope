@@ -60,10 +60,13 @@ ACCEPTED_STATUS = frozenset(range(200, 207)) | {429}
 _RETRYABLE_STATUS = frozenset({408, 425, 500, 502, 503, 504})
 
 DEFAULT_TIMEOUT_S = 15.0
-# One retry rather than several: a URL is already asked for twice per attempt
-# (see `_attempt`), and a host that has ignored four requests is not going to
-# answer the fifth inside a CI job's patience.
-DEFAULT_RETRIES = 1
+# Two retries, backing off. The original reasoning -- a host that ignored four
+# requests will not answer the fifth -- holds for a host that is down, and not
+# for one that is throttling, which is the common case on a shared CI egress
+# address. Two seconds is not patience; 2s then 4s gets a throttled request
+# through often enough to be worth the wall clock, and costs a genuinely dead
+# URL six seconds.
+DEFAULT_RETRIES = 2
 RETRY_WAIT_S = 2.0
 DEFAULT_JOBS = 16
 
@@ -367,7 +370,28 @@ def external_errors(
     retries: int = DEFAULT_RETRIES,
     probe: Callable[[str], str] | None = None,
 ) -> list[str]:
-    """URLs nobody answered for, reported once each with where they came from.
+    """The failures alone, for a caller that does not report throttling."""
+    return external_report(
+        found, exclude=exclude, jobs=jobs, timeout=timeout,
+        retries=retries, probe=probe,
+    )[0]
+
+
+def external_report(
+    found: list[Reference],
+    *,
+    exclude: tuple[str, ...] | list[str] = (),
+    jobs: int = DEFAULT_JOBS,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    retries: int = DEFAULT_RETRIES,
+    probe: Callable[[str], str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """`(unreachable, throttled)`, each reported once with where it came from.
+
+    Split because the two mean different things to a run: an unreachable URL
+    is a reference to fix, and a throttled one is a URL this run could not get
+    an answer about. Failing on the second reports a link as rotten on the
+    evidence of a host having had enough of us.
 
     `probe` answers "" for a reachable URL and a reason otherwise. It is a
     parameter so the tests can grade this logic without a network, which is
@@ -384,7 +408,7 @@ def external_errors(
         grouped.setdefault(url, []).append(reference)
 
     if not grouped:
-        return []
+        return [], []
 
     def check_url(url: str) -> str:
         wait = timeout
@@ -412,15 +436,48 @@ def external_errors(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         checked = [pair for batch in pool.map(check_host, hosts.values()) for pair in batch]
 
+    # A host that answered for some of its URLs is up, so a transient
+    # server-side status on another of them is that host shedding our load,
+    # not the reference having rotted. That is the reasoning already written
+    # above `ACCEPTED_STATUS` for 429; github.com signals the same thing with
+    # 503, which lands in `_RETRYABLE_STATUS` and failed the run.
+    #
+    # Scoped to hosts that demonstrably work, so a host that is genuinely down
+    # -- every one of its URLs failing -- is still reported in full. One URL
+    # on a host is never excused by itself, because a lone URL offers no
+    # evidence either way.
+    answered = {_host(url) for url, detail in checked if not detail}
+
     errors: list[str] = []
+    throttled: list[str] = []
     for url, detail in sorted(checked):
         if not detail:
             continue
         seen = ", ".join(
             _where(reference.source, reference.line) for reference in grouped[url]
         )
+        if _is_transient(detail) and _host(url) in answered:
+            throttled.append(f"{url} ({detail}), referenced from: {seen}")
+            continue
         errors.append(f"{url} is unreachable ({detail}). Referenced from: {seen}.")
-    return errors
+    return errors, throttled
+
+
+def _host(url: str) -> str:
+    return urllib.parse.urlsplit(url).netloc.lower()
+
+
+def _is_transient(detail: str) -> bool:
+    """Whether a failure detail names a status worth blaming on the host.
+
+    Matched off the reported text rather than threaded back through `probe`,
+    which is a seam the tests supply and whose `-> str` shape is worth more
+    than avoiding one parse. Transport failures (timeouts, resets) are
+    deliberately not included: they carry no status, and unlike a 503 they are
+    as consistent with a URL that hangs as with a host under load.
+    """
+    code = detail.partition("HTTP ")[2].strip() if detail.startswith("HTTP ") else ""
+    return code.isdigit() and int(code) in _RETRYABLE_STATUS
 
 
 def external_urls(found: list[Reference]) -> list[str]:
@@ -433,7 +490,10 @@ def _probe(url: str, *, timeout: float, retries: int) -> str:
     detail = ""
     for attempt in range(retries + 1):
         if attempt:
-            time.sleep(RETRY_WAIT_S * attempt)
+            # Doubling rather than growing by a constant: a host that is
+            # shedding load needs the gap to widen, and the first gap is the
+            # one most likely to be too short.
+            time.sleep(RETRY_WAIT_S * (2 ** (attempt - 1)))
         detail, retryable = _attempt(url, timeout)
         if not detail or not retryable:
             return detail
