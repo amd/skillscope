@@ -2344,6 +2344,120 @@ class TestExternalReferences(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
 
 
+class TestAThrottledHostIsNotLinkRot(unittest.TestCase):
+    """A 503 from a host that answered elsewhere is load shedding, not rot.
+
+    This is the reasoning already written above `ACCEPTED_STATUS` for 429:
+    a host rate-limiting us says nothing about the reference. github.com
+    signals the same thing with 503, which sat in `_RETRYABLE_STATUS` and
+    failed the run -- including, in one real run, on the link to this
+    catalogue's own LICENSE.
+    """
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+        self.folder = self.repo.skill("demo", dataset=tier0_dataset("demo"))
+        self.repo.activate()
+
+    def markdown(self, text: str) -> list:
+        (self.folder / "SKILL.md").write_text(text, encoding="utf-8")
+        return references.collect()
+
+    def probe(self, answers: dict) -> callable:
+        return lambda url: answers.get(url, "")
+
+    def test_a_transient_status_is_excused_when_the_host_answered_elsewhere(self) -> None:
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+        )
+        errors, throttled = references.external_report(
+            found,
+            probe=self.probe({"https://example.com/one": "HTTP 503"}),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(throttled), 1, throttled)
+        self.assertIn("https://example.com/one", throttled[0])
+        self.assertIn("HTTP 503", throttled[0])
+
+    def test_a_host_that_never_answered_is_still_reported(self) -> None:
+        # The case the rule must not swallow: every URL on the host failing is
+        # a host that is down, and that is worth failing a run over.
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+        )
+        errors, throttled = references.external_report(
+            found, probe=lambda url: "HTTP 503"
+        )
+        self.assertEqual(throttled, [])
+        self.assertEqual(len(errors), 2, errors)
+
+    def test_a_lone_url_on_a_host_is_never_excused(self) -> None:
+        # Nothing else on the host answered, so there is no evidence the host
+        # is up, and excusing it would be excusing every 503 everywhere.
+        found = self.markdown("[only](https://example.com/one)\n")
+        errors, throttled = references.external_report(
+            found, probe=lambda url: "HTTP 503"
+        )
+        self.assertEqual(throttled, [])
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_a_404_is_never_excused(self) -> None:
+        # A 4xx is an answer. The host told us the reference is gone, and a
+        # working sibling URL does not soften that.
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+        )
+        errors, throttled = references.external_report(
+            found,
+            probe=self.probe({"https://example.com/one": "HTTP 404"}),
+        )
+        self.assertEqual(throttled, [])
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_each_host_is_judged_on_its_own_answers(self) -> None:
+        # A working example.com must not excuse a 503 from a host that has
+        # said nothing at all.
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+            "[c](https://other.example.org/x)\n"
+        )
+        errors, throttled = references.external_report(
+            found,
+            probe=self.probe({
+                "https://example.com/one": "HTTP 503",
+                "https://other.example.org/x": "HTTP 503",
+            }),
+        )
+        self.assertEqual(len(throttled), 1, throttled)
+        self.assertIn("https://example.com/one", throttled[0])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("https://other.example.org/x", errors[0])
+
+    def test_a_transport_failure_is_not_excused(self) -> None:
+        # Deliberate: it carries no status, and reads as consistently with a
+        # URL that hangs as with a host under load.
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+        )
+        errors, throttled = references.external_report(
+            found,
+            probe=self.probe({"https://example.com/one": "timed out"}),
+        )
+        self.assertEqual(throttled, [])
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_external_errors_still_returns_the_failures_alone(self) -> None:
+        # The old shape, kept for callers that do not report throttling.
+        found = self.markdown(
+            "[a](https://example.com/one) [b](https://example.com/two)\n"
+        )
+        errors = references.external_errors(
+            found,
+            probe=self.probe({"https://example.com/one": "HTTP 503"}),
+        )
+        self.assertEqual(errors, [])
+
+
 class TestExternalProbe(unittest.TestCase):
     """When an answer from a server counts as "the reference is fine"."""
 

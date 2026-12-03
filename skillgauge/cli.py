@@ -349,13 +349,26 @@ def cmd_structural(args: argparse.Namespace) -> int:
     )
 
     if args.external:
-        errors = references.external_errors(
+        errors, throttled = references.external_report(
             found, exclude=cfg.excluded_urls, jobs=args.jobs
         )
+        if throttled:
+            # Said out loud rather than passed over. These are URLs this run
+            # could not get an answer about, so the count below is not the
+            # whole catalogue and should not read as though it were.
+            print(
+                f"[evals] {len(throttled)} external URL(s) not checked -- the "
+                "host answered for others and throttled these:"
+            )
+            for line in throttled:
+                print(f"  - {line}")
         if errors:
             _report_failures(errors)
             return 1
-        print(f"[evals] OK: {len(external)} external URL(s) answered.")
+        print(
+            f"[evals] OK: {len(external) - len(throttled)} external URL(s) "
+            f"answered{f', {len(throttled)} not checked' if throttled else ''}."
+        )
     elif external:
         print(
             f"[evals] {len(external)} external URL(s) not fetched. "
