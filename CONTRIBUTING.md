@@ -115,8 +115,17 @@ user, the way the history does: "Let a repo set the dataset bar its skills are
 held to", not `feat: dataset bar`. Explain why in the body.
 
 Sign your commits (SSH or GPG): branch protection on `main` accepts signed
-commits only. Please also add a Developer Certificate of Origin sign-off with
-`git commit -s`; no CI check enforces it yet.
+commits only. Add a Developer Certificate of Origin sign-off with
+`git commit -s`. The commit-signoff check, which is not a required one, checks
+every commit in a pull request. It fails any commit GitHub does not show as
+Verified, merges included. It also fails a commit that is not a merge if its
+`Signed-off-by` trailer is missing or does not carry the commit's author's or
+committer's email. A merge commit needs no sign-off, so changes made while
+resolving a merge conflict are not checked for one. When the check cannot ask
+GitHub about a commit, its annotation says UNDECIDED: re-run the job.
+`python tools/verify_commits.py --base origin/main` runs it on your branch,
+except that locally it can only see that a commit carries a signature, not that
+GitHub shows it as Verified.
 
 ### Review and merge
 

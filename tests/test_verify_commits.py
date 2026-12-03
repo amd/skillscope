@@ -35,6 +35,38 @@ sys.modules[_SPEC.name] = vc
 _SPEC.loader.exec_module(vc)
 
 SIGNOFF = "\n\nSigned-off-by: A Contributor <a@example.com>"
+
+
+def annotations(out: str) -> list[tuple[str, dict[str, str], str]]:
+    """`(command, properties, message)` per line, as the Actions runner reads them.
+
+    The same rules as its `ActionCommand.TryParseV2`: properties are split on
+    `,`, a piece with no `=` is dropped, and values are then unescaped.
+    """
+    def unescape(text: str, prop: bool) -> str:
+        pairs = [("%0D", "\r"), ("%0A", "\n")]
+        if prop:
+            pairs += [("%3A", ":"), ("%2C", ",")]
+        for token, char in pairs + [("%25", "%")]:
+            text = text.replace(token, char)
+        return text
+
+    found = []
+    for line in out.splitlines():
+        if not line.startswith("::") or line.find("::", 2) < 0:
+            continue
+        end = line.find("::", 2)
+        info, message = line[2:end], line[end + 2:]
+        name, _, props = info.partition(" ")
+        properties = {}
+        for piece in filter(None, props.split(",")):
+            key, eq, value = piece.partition("=")
+            if eq and key and value:
+                properties[key] = unescape(value, prop=True)
+        found.append((name, properties, unescape(message, prop=False)))
+    return found
+
+
 FAKE_SIGNATURE = (
     "gpgsig -----BEGIN SSH SIGNATURE-----\n"
     " U1NIU0lHAAAAAQ==\n"
@@ -306,6 +338,14 @@ class TestLocally(Repo):
         self.assertEqual(code, 0, out)
         self.assertFalse(any(line.startswith("::") for line in out.splitlines()))
 
+    def test_a_subject_cannot_carry_an_old_style_command(self) -> None:
+        # The runner matches `##[command]` anywhere in a line, not only at its start.
+        self.commit("subj ##[error]injected ##[stop-commands]tok")
+        code, out = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertNotIn("##[", out)
+        self.assertIn("# #[error]injected", out)
+
 
 class TestWithGitHub(Repo):
     def test_a_verified_commit_passes_even_without_a_local_signature(self) -> None:
@@ -346,6 +386,30 @@ class TestWithGitHub(Repo):
         self.assertEqual(code, 2)
         self.assertEqual([l for l in out.splitlines() if l.startswith("::error title=pwn")], [])
 
+    def test_a_reason_cannot_start_a_line_of_its_own(self) -> None:
+        self.commit("change" + SIGNOFF)
+        summary = Path(self.root) / "summary.md"
+        os.environ["GITHUB_ACTIONS"] = "true"
+        os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+        code, out = self.run_main(
+            "--github", "o/r",
+            verify=lambda repo, sha, token: (False, "bad\n::error title=pwn::INJECTED"),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual([l for l in out.splitlines() if l.startswith("::error title=pwn")], [])
+        self.assertNotIn("\n::error title=pwn", summary.read_text(encoding="utf-8"))
+
+    def test_a_percent_sign_reaches_the_annotation_as_itself(self) -> None:
+        # The runner decodes %0A in a message to a newline, so a literal % is escaped.
+        self.commit("change" + SIGNOFF)
+        os.environ["GITHUB_ACTIONS"] = "true"
+        code, out = self.run_main(
+            "--github", "o/r", verify=lambda repo, sha, token: (False, "bad%0Areason"),
+        )
+        self.assertEqual(code, 1)
+        [(_, _, message)] = annotations(out)
+        self.assertIn("(bad%0Areason)", message)
+
     def test_an_http_error_is_named(self) -> None:
         import urllib.error
 
@@ -367,6 +431,34 @@ class TestWithGitHub(Repo):
         _, out = self.run_main("--github", "o/r", verify=silent)
         self.assertIn("could not ask GitHub: TimeoutError", out)
 
+    def test_an_unanswered_request_is_annotated_as_undecided(self) -> None:
+        self.commit("change" + SIGNOFF)
+        os.environ["GITHUB_ACTIONS"] = "true"
+
+        def broken(repo, sha, token):
+            raise OSError("HTTP Error 502")
+
+        code, out = self.run_main("--github", "o/r", verify=broken)
+        self.assertEqual(code, 2)
+        [(command, properties, message)] = annotations(out)
+        self.assertEqual(command, "error")
+        self.assertRegex(properties["title"], r"^UNDECIDED, re-run the job: commit [0-9a-f]{10}$")
+        self.assertIn("could not ask GitHub: HTTP Error 502", message)
+
+    def test_a_real_failure_on_an_unanswered_commit_is_annotated_as_failed(self) -> None:
+        self.commit("change, without a trailer")
+        os.environ["GITHUB_ACTIONS"] = "true"
+
+        def broken(repo, sha, token):
+            raise OSError("HTTP Error 502")
+
+        code, out = self.run_main("--github", "o/r", verify=broken)
+        self.assertEqual(code, 1)
+        [(_, properties, message)] = annotations(out)
+        self.assertRegex(properties["title"], r"^FAILED: commit [0-9a-f]{10}$")
+        self.assertIn("no Signed-off-by trailer", message)
+        self.assertIn("could not ask GitHub", message)
+
     def test_an_unanswered_request_is_not_summarised_as_a_failure(self) -> None:
         self.commit("change" + SIGNOFF)
         summary = Path(self.root) / "summary.md"
@@ -378,7 +470,9 @@ class TestWithGitHub(Repo):
         self.assertEqual(self.run_main("--github", "o/r", verify=broken)[0], 2)
         text = summary.read_text(encoding="utf-8")
         self.assertNotIn("fail.", text)
-        self.assertIn("GitHub could not be asked about 1 commit(s); re-run the job.", text)
+        self.assertIn(
+            "**UNDECIDED, re-run the job**: GitHub could not be asked about 1 commit(s).", text
+        )
         self.assertIn("| unknown |", text)
 
     def test_a_real_failure_outranks_an_unanswered_request(self) -> None:
@@ -410,6 +504,25 @@ class TestWithGitHub(Repo):
         os.environ["GH_TOKEN"] = "t0k"
         self.run_main("--github", "o/r", verify=lambda repo, sha, token: seen.append(token) or (True, ""))
         self.assertEqual(seen, ["t0k"])
+
+
+class TestEscaping(unittest.TestCase):
+    """What reaches the runner decodes back to exactly what was printed."""
+
+    TRICKY = "50% done%0A\r\nnext: a,b::c"
+
+    def test_a_message_round_trips(self) -> None:
+        line = f"::error title=t::{vc.escape_data(self.TRICKY)}"
+        self.assertEqual(len(line.splitlines()), 1)
+        [(_, _, message)] = annotations(line)
+        self.assertEqual(message, self.TRICKY)
+
+    def test_a_title_round_trips(self) -> None:
+        line = f"::error title={vc.escape_property(self.TRICKY)}::m"
+        self.assertEqual(len(line.splitlines()), 1)
+        [(_, properties, message)] = annotations(line)
+        self.assertEqual(properties["title"], self.TRICKY)
+        self.assertEqual(message, "m")
 
 
 class TestAskingGitHub(unittest.TestCase):
@@ -500,9 +613,12 @@ class TestOnActions(Repo):
         os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
         code, out = self.run_main()
         self.assertEqual(code, 1)
-        self.assertIn("::error title=Commit ", out)
+        [(command, properties, message)] = annotations(out)
+        self.assertEqual(command, "error")
+        self.assertRegex(properties["title"], r"^FAILED: commit [0-9a-f]{10}$")
+        self.assertIn("no Signed-off-by trailer", message)
         text = summary.read_text(encoding="utf-8")
-        self.assertIn("1 of 1 commit(s) fail.", text)
+        self.assertIn("**FAILED**: 1 of 1 commit(s) fail.", text)
         self.assertIn("| **no** | **no** |", text)
         self.assertIn("git rebase --signoff", text)
 
@@ -526,7 +642,7 @@ class TestOnActions(Repo):
         code, _ = self.run_main("--github", "o/r", verify=lambda repo, sha, token: (True, ""))
         self.assertEqual(code, 0)
         text = summary.read_text(encoding="utf-8")
-        self.assertIn("All 1 commit(s) are signed off and signed.", text)
+        self.assertIn("**PASSED**: all 1 commit(s) are signed off and signed.", text)
         self.assertIn("| GitHub Verified |", text)
         self.assertIn("pipe \\| and \\\\ backslash", text)
         self.assertNotIn("To fix:", text)

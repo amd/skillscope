@@ -15,10 +15,14 @@ Two properties, per commit in `<base>..<head>`:
   who made the commit. Matched on email address, case-insensitively, and read
   with git's own trailer parser, so a line that merely looks like a trailer in
   the middle of a message does not count. A merge commit is exempt: the
-  commits it brings in carry their own. This is not the DCO GitHub App's
-  rule, which also matches the name, accepts the line anywhere in the
-  message, and exempts bot authors; no commit is exempt here for being a
-  bot's.
+  commits it brings in carry their own. The exemption is by parent count
+  alone, so what a merge itself changes, such as a conflict resolution, is
+  not held to a sign-off, and a squash merge folds that change into the
+  commit that lands on `main`, which this check never sees because it runs
+  on the pull request's range. A merge still needs a signature. This is not
+  the DCO GitHub App's rule, which also matches the name, accepts the line
+  anywhere in the message, and exempts bot authors; no commit is exempt here
+  for being a bot's.
 * **Signature.** Locally, the commit object has to carry one -- presence, not
   validity, because checking validity needs the signer's key, which a
   contributor's machine need not have. With `--github`, GitHub's own verdict
@@ -82,8 +86,23 @@ class Commit:
 
 
 def clean(text: str) -> str:
-    """One printable line: a subject must not start lines of its own."""
-    return _CONTROL.sub(" ", text)
+    """One printable line that the runner reads as text, never as a command.
+
+    Control characters would let a subject start a line of its own, and a
+    line starting `::` is a workflow command. The runner's older syntax,
+    `##[command]`, is matched anywhere in a line, so it is broken up as well.
+    """
+    return _CONTROL.sub(" ", text).replace("##[", "# #[")
+
+
+def escape_data(text: str) -> str:
+    """A workflow command's message, as `@actions/core` escapes it."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def escape_property(text: str) -> str:
+    """A workflow command's property: the runner splits them on `,`."""
+    return escape_data(text).replace(":", "%3A").replace(",", "%2C")
 
 
 def signoff_emails(commit: Commit) -> set[str]:
@@ -105,11 +124,12 @@ def evaluate(commits: list[Commit], *, github: bool) -> list[Commit]:
     for commit in commits:
         commit.problems = []
         if not commit.is_merge:
+            emails = signoff_emails(commit)
             if not commit.signoffs:
                 commit.problems.append("no Signed-off-by trailer")
-            elif not signoff_emails(commit):
+            elif not emails:
                 commit.problems.append("Signed-off-by carries no <email address>")
-            elif not signoff_emails(commit) & {
+            elif not emails & {
                 commit.author_email.lower(),
                 commit.committer_email.lower(),
             }:
@@ -221,12 +241,13 @@ def report(
         rows.append("| " + " | ".join(cells) + " |")
     lines = []
     if failing:
-        lines.append(f"{len(failing)} of {len(commits)} commit(s) fail.")
+        lines.append(f"**FAILED**: {len(failing)} of {len(commits)} commit(s) fail.")
     if undecided:
         lines.append(
-            f"GitHub could not be asked about {len(undecided)} commit(s); re-run the job."
+            f"**UNDECIDED, re-run the job**: GitHub could not be asked about "
+            f"{len(undecided)} commit(s)."
         )
-    verdict = " ".join(lines) or f"All {len(commits)} commit(s) are signed off and signed."
+    verdict = " ".join(lines) or f"**PASSED**: all {len(commits)} commit(s) are signed off and signed."
     return "## Commit sign-off and signatures\n\n" + verdict + "\n\n" + "\n".join(rows) + "\n"
 
 
@@ -263,7 +284,8 @@ def main(
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         for commit in commits:
             try:
-                commit.verified, commit.reason = verify(args.github, commit.sha, token)
+                verified, reason = verify(args.github, commit.sha, token)
+                commit.verified, commit.reason = verified, clean(reason)
             except Exception as error:  # noqa: BLE001 -- recorded and reported, never a pass
                 commit.unknown = clean(str(error)) or type(error).__name__
 
@@ -273,7 +295,11 @@ def main(
         text = state(commit) or "ok"
         print(f"{commit.sha[:10]} {commit.subject}: {text}")
         if text != "ok" and on_actions:
-            print(f"::error title=Commit {commit.sha[:10]}::{text}")
+            # The title is what the Checks list shows: a finding and a gap in
+            # what could be asked must not look alike there.
+            verdict = "FAILED" if commit.problems else "UNDECIDED, re-run the job"
+            title = escape_property(f"{verdict}: commit {commit.sha[:10]}")
+            print(f"::error title={title}::{escape_data(text)}")
 
     undecided = [c for c in commits if c.unknown]
     # A definite problem on any commit outranks not knowing about another.
