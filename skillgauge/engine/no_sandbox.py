@@ -135,6 +135,45 @@ def run_completed(events: list[dict]) -> tuple[bool, str]:
     return completed, final
 
 
+def run_errored(events: list[dict]) -> str | None:
+    """What the CLI said when it ended a run it considers failed, if it did.
+
+    The `result` event carries `is_error`, and nothing read it. A run the CLI
+    marked failed therefore arrived as an ordinary completion whose answer
+    happened to be the failure text, and that text went to the judge as the
+    agent's reply. The judge reads it honestly and reports the expectation
+    unmet, so a gateway returning 504 is published as the skill having failed
+    to say what it was asked to say. Two legs of `moat-cuda-to-rocm` were
+    scored that way in one catalogue run, against expectations the agent was
+    never given the chance to meet.
+
+    An errored run has no answer to grade, so the caller raises rather than
+    grading one. Whether the failure was the provider's or the agent's is a
+    separate question, answered downstream by `is_provider_error` off this
+    text: both belong in the errors column, only one is an outage.
+
+    Pure, and beside `run_completed` for the same reason it is: the unit suite
+    runs without the inspect extra, so a rule reachable only through inspect's
+    objects would go untested in CI.
+
+    The last `result` event wins, matching `run_completed`. `None` means no
+    result event said so, which includes a stream that carried none at all --
+    that is `run_completed`'s question, not this one.
+    """
+    failure: str | None = None
+    for event in events:
+        if event.get("type") != "result":
+            continue
+        if not event.get("is_error"):
+            # An explicit False clears a failure an earlier result reported,
+            # so a retried run is not held to the attempt it recovered from.
+            failure = None
+            continue
+        text = event.get("result")
+        failure = text.strip() if isinstance(text, str) and text.strip() else "no detail given"
+    return failure
+
+
 def events_to_messages(events: list[dict], prompt: str) -> tuple[list, str]:
     """Turn the CLI's stream into inspect messages, and the final answer.
 
@@ -603,6 +642,13 @@ def harness_solver(
             for event in events:
                 usage.record_stream_event(event)
                 _record_room(state, event, room_names)
+
+            # After the usage walk, because a run that failed still spent the
+            # tokens it spent and the budget has to see them.
+            if (failure := run_errored(events)) is not None:
+                raise RuntimeError(
+                    f"{harness.binary} reported a failed run: {failure}"
+                )
 
             messages, final = events_to_messages(events, prompt)
             state.messages.extend(messages)

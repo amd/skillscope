@@ -444,6 +444,14 @@ asks it once per case and names any skill nobody staged; `behavioral` does not r
 the room check. The CLI's own built-in skills are present in every room and are not
 counted as extras, though they can still win a prompt.
 
+**A run the CLI marks failed is not graded.** The harness's closing `result`
+event carries an `is_error` flag, and a run that sets it is reported in the
+errors column rather than against the case's expectations. The failure text is
+not an answer, so grading it would attribute the harness's problem to the skill:
+a gateway returning 504 would read as the skill having failed to say what it was
+asked to say. Whether the failure was the provider's is decided separately off
+the same text, and marks the case `degraded` without changing where it lands.
+
 Where the agent runs is the axis worth choosing along: the host measures the machine as it is, with whatever else is installed
 on it, and the sandbox measures the skill alone. When the two disagree, the
 disagreement is usually a fact about one of those environments rather than

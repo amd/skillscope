@@ -3558,6 +3558,99 @@ class TestAnEmptyAnswerIsStillAnAnswer(unittest.TestCase):
         self.assertEqual(source.count('"(no final message)"'), 2)
 
 
+class TestAFailedRunIsNotAnAnswer(unittest.TestCase):
+    """A run the CLI marked failed must not be graded as a reply.
+
+    `is_error` on the `result` event went unread, so a failed run arrived as an
+    ordinary completion carrying the failure text as its answer. The judge then
+    graded that text against the case's expectations and reported them unmet --
+    publishing a gateway outage as the skill having failed to say what it was
+    asked to say.
+
+    Exercised through `run_errored`, which is pure, for the reason the sibling
+    class gives: the unit suite runs without the inspect extra.
+    """
+
+    def test_a_successful_run_reports_no_failure(self) -> None:
+        self.assertIsNone(
+            engine_no_sandbox.run_errored(
+                [{"type": "result", "result": "all done", "is_error": False}]
+            )
+        )
+
+    def test_a_result_event_without_the_field_is_not_a_failure(self) -> None:
+        # The field is absent on harnesses that never set it, and absence must
+        # not read as failure or every such run would error.
+        self.assertIsNone(
+            engine_no_sandbox.run_errored([{"type": "result", "result": "fine"}])
+        )
+
+    def test_a_failed_run_reports_what_the_cli_said(self) -> None:
+        # The real shape: the text that used to reach the judge as the agent's
+        # considered reply.
+        self.assertEqual(
+            engine_no_sandbox.run_errored(
+                [{
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "API Error: 504 Gateway Timeout",
+                }]
+            ),
+            "API Error: 504 Gateway Timeout",
+        )
+
+    def test_a_failure_with_no_text_still_reports(self) -> None:
+        # Silence from a failed run is still a failed run; returning None here
+        # would grade it as an ordinary empty answer.
+        self.assertEqual(
+            engine_no_sandbox.run_errored([{"type": "result", "is_error": True}]),
+            "no detail given",
+        )
+
+    def test_a_stream_with_no_result_event_reports_no_failure(self) -> None:
+        # Whether the CLI finished at all is `run_completed`'s question.
+        self.assertIsNone(
+            engine_no_sandbox.run_errored(
+                [{"type": "assistant", "message": {"content": []}}]
+            )
+        )
+
+    def test_a_later_success_clears_an_earlier_failure(self) -> None:
+        self.assertIsNone(
+            engine_no_sandbox.run_errored([
+                {"type": "result", "is_error": True, "result": "API Error: 529"},
+                {"type": "result", "is_error": False, "result": "recovered"},
+            ])
+        )
+
+    def test_the_last_failure_wins(self) -> None:
+        self.assertEqual(
+            engine_no_sandbox.run_errored([
+                {"type": "result", "is_error": True, "result": "first"},
+                {"type": "result", "is_error": True, "result": "last"},
+            ]),
+            "last",
+        )
+
+    def test_a_gateway_failure_is_recognised_as_the_provider_s(self) -> None:
+        # The division of labour: `run_errored` says the run failed, and the
+        # existing heuristic says whose fault it was. Both are needed for the
+        # case to land in the errors column marked as an outage rather than as
+        # a skill that misbehaved.
+        failure = engine_no_sandbox.run_errored(
+            [{"type": "result", "is_error": True, "result": "API Error: 504"}]
+        )
+        self.assertTrue(routing.is_provider_error(failure))
+
+    def test_the_driver_refuses_to_grade_a_failed_run(self) -> None:
+        # The behaviour this exists for, read off the solver rather than the
+        # helper: a failed run raises instead of reaching `events_to_messages`.
+        source = inspect.getsource(engine_no_sandbox)
+        self.assertIn("run_errored(events)", source)
+        self.assertIn("reported a failed run", source)
+
+
 class TestTheRoomHoldsTheSkillNotItsTests(unittest.TestCase):
     """`evals/` is the answer key, and it was in the room on one leg.
 
