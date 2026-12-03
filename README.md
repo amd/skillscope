@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 ![AMD](https://img.shields.io/badge/AMD-Skillgauge-ED1C24?logo=amd&logoColor=white)
 ![Agent Skills](https://img.shields.io/badge/Agent_Skills-Standard-7B2D8E)
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-Compatible-F07535?logo=claude&logoColor=white)](https://www.anthropic.com/claude-code)
 [![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-Reusable-2088FF?logo=githubactions&logoColor=white)](https://github.com/amd/skillgauge/blob/main/.github/workflows/reusable.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/amd/skillgauge/blob/main/LICENSE)
