@@ -9,13 +9,13 @@ tests fail when a change quietly removes what makes that run trustworthy: the
 pinned version and SHA-256, the checksum verification, `--fail-on-unknown`,
 and a header that is still the one this repo's files carry.
 
-Standard library only (tomllib is 3.11+; the 3.10 legs skip the config test).
+Standard library only.
 """
 
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -74,19 +74,14 @@ class TestTheWorkflowPinsHawkeye(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(sys.version_info >= (3, 11), "tomllib is 3.11+; the 3.12 legs run this")
 class TestTheConfigKeepsTheHeader(unittest.TestCase):
     def test_the_header_is_the_one_pyproject_carries(self) -> None:
-        import tomllib
-
         config = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(
             config["header"]["text"].strip("\n"), header_of(REPO_ROOT / "pyproject.toml")
         )
 
     def test_every_file_is_selected_unless_excluded(self) -> None:
-        import tomllib
-
         config = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(config["files"]["includes"], [])
 
