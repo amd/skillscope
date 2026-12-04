@@ -1,0 +1,48 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+name: commit-signoff
+
+# Every commit a pull request adds is signed off by its author or committer
+# (the Developer Certificate of Origin) and shows as Verified on GitHub.
+# tools/verify_commits.py decides; tests/test_verify_commits.py pins each rule.
+#
+# Branch protection on `main` already refuses unsigned commits at merge; this
+# says so on the pull request, commit by commit, and adds the one thing
+# protection does not check, the sign-off. rocm-cli does the same with
+# `cargo xtask verify-commits --require-verified`.
+#
+# Not a required check: that is a repository setting, decided separately. No
+# secrets: the job's own read-only token, which is what a pull request from a
+# fork gets too.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-signoff:
+    name: Commits signed off and signed
+    runs-on: ubuntu-latest
+    steps:
+      # Full history, so the range below can be computed. The default checkout
+      # is GitHub's merge of the PR into its base; the PR head is one of its
+      # parents, so it is present, and the script is the merged copy.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The base branch as it is now, not the event's base.sha, which can lag
+      # behind it: after the PR takes in newer commits from main, a stale
+      # base.sha would put main's own commits in the range.
+      - name: Every commit is signed off and Verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: python3 tools/verify_commits.py --base "origin/$BASE_REF" --head "$HEAD" --github "$REPO"
