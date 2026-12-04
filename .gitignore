@@ -1,3 +1,7 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
 # Python
 __pycache__/
 *.pyc
@@ -20,3 +24,7 @@ tools/logs/
 
 # Nested checkout of this repo, used by the reusable workflows in CI
 .skillgauge-action/
+
+# The hawkeye binary the licence-headers workflow installs into the checkout.
+# hawkeye honours .gitignore, so without this it would check its own files.
+/.hawkeye-bin/
