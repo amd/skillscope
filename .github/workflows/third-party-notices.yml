@@ -1,0 +1,87 @@
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+
+name: third-party-notices
+
+# THIRD_PARTY_NOTICES.txt records the licences a default install on Python 3.12
+# brings in, generated from tools/notices/requirements.txt by
+# tools/third_party_notices.py. This job fails when the lock no longer follows
+# from pyproject.toml, or when the notices no longer follow from the lock.
+#
+# rocm-cli generates its notices with cargo-about from Cargo.lock. Python has
+# no lockfile here, so tools/notices/requirements.txt is one: a hashed
+# `uv pip compile` for Python 3.12 on Linux x86-64.
+#
+# It runs only when something it reads changes, because its first step needs
+# PyPI: an outage there should not turn every pull request red. Run it by hand
+# (workflow_dispatch) to check against PyPI as it stands. The install checks
+# the Linux wheels' hashes only, and the lock step leaves hash lines out, so
+# nothing here checks the lock's Windows and macOS hashes: they are what uv
+# wrote when the lock was compiled.
+#
+# Not a required check: that is a repository setting, decided separately. No
+# secrets and a read-only token, so a pull request from a fork runs it too.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - pyproject.toml
+      - THIRD_PARTY_NOTICES.txt
+      - tools/notices/**
+      - tools/third_party_notices.py
+      - .github/workflows/third-party-notices.yml
+  pull_request:
+    paths:
+      - pyproject.toml
+      - THIRD_PARTY_NOTICES.txt
+      - tools/notices/**
+      - tools/third_party_notices.py
+      - .github/workflows/third-party-notices.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  third-party-notices:
+    name: Third-party notices current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          # The uv that wrote the lock: another version can format it differently.
+          version: "0.13.6"
+
+      # Recompiling onto a copy of the lock keeps every pin that still fits, so
+      # the pins change only when pyproject.toml asks for something the lock no
+      # longer satisfies, or drops or adds a dependency. The comparison leaves
+      # out the hash lines and the two-line header: a wheel uploaded later for a
+      # version already pinned adds a hash, and is no reason to fail a pull
+      # request. The flags are the ones written at the top of the lock.
+      - name: The lock still follows from pyproject.toml
+        run: |
+          cp tools/notices/requirements.txt "$RUNNER_TEMP/lock.txt"
+          uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-manylinux_2_28 --generate-hashes -o "$RUNNER_TEMP/lock.txt"
+          diff -u \
+            <(grep -v -- '--hash=' tools/notices/requirements.txt | sed '1,2d') \
+            <(grep -v -- '--hash=' "$RUNNER_TEMP/lock.txt" | sed '1,2d')
+
+      # `--no-deps` with `--require-hashes`: exactly the lock, every file
+      # checked against its hash, nothing resolved today.
+      - name: Install the locked dependency set
+        run: |
+          python -m venv .notices-venv
+          .notices-venv/bin/python -m pip install --require-hashes --no-deps -r tools/notices/requirements.txt
+
+      - name: THIRD_PARTY_NOTICES.txt matches the lock
+        run: .notices-venv/bin/python tools/third_party_notices.py --check

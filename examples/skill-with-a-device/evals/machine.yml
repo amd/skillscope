@@ -1,8 +1,6 @@
-###############################################################################
 # Copyright Advanced Micro Devices, Inc.
 #
 # SPDX-License-Identifier: MIT
-###############################################################################
 
 # Example: a skill whose behavioral cases need real hardware.
 #
