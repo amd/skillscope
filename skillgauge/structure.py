@@ -20,7 +20,7 @@ So these rules are checked where they cost nothing:
     matches the folder it is in.
   * ``description`` is a non-empty string of at most
     :data:`MAX_DESCRIPTION_LENGTH` characters.
-  * the body is at most :data:`MAX_BODY_LINES` lines.
+  * the body is at most ``max_body_lines`` lines, which the repo sets.
 
 Then whatever else the repo requires of every skill, which is a policy rather
 than a format and so arrives as configuration: ``skill_files`` names files each
@@ -50,10 +50,13 @@ SKILL_FILE = "SKILL.md"
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
 
-# Past this, a body is reference material rather than instructions, and an
-# agent reads it in full every time the skill loads. Sibling files linked from
-# SKILL.md are read only when they are needed.
-MAX_BODY_LINES = 500
+# How long a body may run to is `max_body_lines` on the config, not a constant
+# here, because it is the one limit in this file that the format does not set.
+# A name over 64 characters and a description over 1024 are truncated by the
+# runtime that loads them; a long body is not. What it costs is an agent reading
+# the whole thing on every activation, which is a real cost and a gradual one,
+# and how much of it a repo will carry is that repo's call. See
+# `DEFAULT_MAX_BODY_LINES` in config.py.
 
 # Names an agent runtime reserves for itself.
 RESERVED_NAME_SUBSTRINGS = ("anthropic", "claude")
@@ -118,7 +121,7 @@ def skill_errors(skill: str) -> list[str]:
         for problem in (
             *_name_errors(declared.get("name"), skill),
             *_description_errors(declared.get("description")),
-            *_body_errors(body),
+            *_body_errors(body, cfg.max_body_lines),
         )
     ]
     return found + _required_errors(skill, folder, cfg)
@@ -218,19 +221,56 @@ def _description_errors(description: object) -> list[str]:
     return []
 
 
-def _body_errors(body: str) -> list[str]:
-    # Surrounding blank lines are not content: the blank line after the closing
-    # `---` should not count against a skill.
+def body_length(body: str) -> int:
+    """Lines of body a skill is judged on.
+
+    Surrounding blank lines are not content: the blank line after the closing
+    `---` should not count against a skill. One definition, so the number a
+    run reports and the number it enforces cannot drift apart.
+    """
     lines = body.splitlines()
     while lines and not lines[0].strip():
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    if len(lines) <= MAX_BODY_LINES:
+    return len(lines)
+
+
+def longest_body() -> tuple[str, int] | None:
+    """The skill with the most body lines, and how many, or None if there are none.
+
+    What a run reports when the limit is off. Turning the check off is a
+    decision about what this repo will carry, and a decision needs the number
+    it is made against; without this, `0` leaves nobody able to see it.
+    Unreadable or frontmatter-less skills are the structural check's to report,
+    so they are passed over rather than counted as zero.
+    """
+    cfg = config.active()
+    longest: tuple[str, int] | None = None
+    for skill in sorted(cfg.skills):
+        try:
+            text = (cfg.skill_path(skill) / SKILL_FILE).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        declared, body, _ = _frontmatter(text)
+        if declared is None:
+            continue
+        count = body_length(body)
+        if longest is None or count > longest[1]:
+            longest = (skill, count)
+    return longest
+
+
+def _body_errors(body: str, limit: int) -> list[str]:
+    if not limit:
+        return []
+
+    count = body_length(body)
+    if count <= limit:
         return []
     return [
         (
-            f"body is {len(lines)} lines; the format allows {MAX_BODY_LINES}. "
+            f"body is {count} lines; this repo allows {limit}. "
             "Move reference material into sibling files and link to them, so "
             "an agent reads it when it needs it rather than on every load."
         )
